@@ -1,0 +1,1 @@
+{"styles":{"buy":"b","tick":"c","stake":"a","symbol":"c","duration":"c","tradeType":"c","digitStats":"a","prediction":"a","contractMode":"c"},"order":["tradeType","symbol","tick","digitStats","contractMode","stake","duration","prediction","buy"],"buy":{"pinned":true}}
