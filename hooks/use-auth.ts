@@ -130,6 +130,7 @@ export interface UseAuthReturn {
   activeAccount: DerivAccount | null;
   activeAccountId: string | null;
   wsUrl: string | undefined;
+  refreshWebSocketUrl: () => Promise<string>;
   login: () => Promise<void>;
   signUp: () => Promise<void>;
   logout: () => void;
@@ -156,6 +157,10 @@ export function useAuth(): UseAuthReturn {
   const initRef = useRef(false);
   const activeAccountIdRef = useRef<string | null>(null);
   const tabHiddenAtRef = useRef<number | null>(null);
+  const pendingOtpRefreshRef = useRef<{
+    accountId: string;
+    promise: Promise<string>;
+  } | null>(null);
 
   // Fetch OTP WebSocket URL for an account
   const fetchOTPUrl = useCallback(
@@ -164,6 +169,58 @@ export function useAuth(): UseAuthReturn {
     },
     []
   );
+
+  const refreshWebSocketUrl = useCallback(() => {
+    const accountId = activeAccountIdRef.current ?? activeAccountId;
+    if (!accountId) {
+      return Promise.reject(
+        new Error('Cannot refresh the WebSocket URL without an authenticated account.')
+      );
+    }
+
+    const pending = pendingOtpRefreshRef.current;
+    if (pending?.accountId === accountId) return pending.promise;
+
+    const authInfo = getAuthInfo();
+    if (!authInfo) {
+      return Promise.reject(
+        new Error('Cannot refresh the WebSocket URL without an authenticated account.')
+      );
+    }
+
+    const promise = (async () => {
+      let currentAuthInfo = authInfo;
+      if (currentAuthInfo.expires_at && Date.now() / 1000 >= currentAuthInfo.expires_at) {
+        try {
+          currentAuthInfo = await refreshAccessToken(
+            currentAuthInfo.refresh_token,
+            getAuthConfig().clientId
+          );
+        } catch (error) {
+          if (activeAccountIdRef.current === accountId) {
+            clearAllAuthData();
+            activeAccountIdRef.current = null;
+            setAccounts([]);
+            setActiveAccountId(null);
+            setWsUrl(undefined);
+            setAuthState('unauthenticated');
+          }
+          throw error;
+        }
+      }
+
+      const otpUrl = await fetchOTPUrl(accountId, currentAuthInfo);
+      if (activeAccountIdRef.current === accountId) setWsUrl(otpUrl);
+      return otpUrl;
+    })();
+    const refresh = { accountId, promise };
+    pendingOtpRefreshRef.current = refresh;
+    const clearPending = () => {
+      if (pendingOtpRefreshRef.current === refresh) pendingOtpRefreshRef.current = null;
+    };
+    void promise.then(clearPending, clearPending);
+    return promise;
+  }, [activeAccountId, fetchOTPUrl]);
 
   // Complete auth: fetch accounts → get OTP → set WS URL
   const completeAuth = useCallback(
@@ -177,6 +234,7 @@ export function useAuth(): UseAuthReturn {
           fetchedAccounts[0];
         setActiveLoginId(selectedAccount.account_id);
         setAccountType(selectedAccount.account_type);
+        activeAccountIdRef.current = selectedAccount.account_id;
         setActiveAccountId(selectedAccount.account_id);
 
         const otpUrl = await fetchOTPUrl(selectedAccount.account_id, authInfo);
@@ -202,6 +260,7 @@ export function useAuth(): UseAuthReturn {
       setActiveLoginId(loginId);
       if (selectedAccount) setAccountType(selectedAccount.account_type);
       setAccounts(cachedAccounts);
+      activeAccountIdRef.current = loginId;
       setActiveAccountId(loginId);
       try {
         const otpUrl = await fetchOTPUrl(loginId, authInfo);
@@ -313,8 +372,7 @@ export function useAuth(): UseAuthReturn {
       if (!authInfo || !accountId) return;
 
       try {
-        const otpUrl = await fetchOTPUrl(accountId, authInfo);
-        setWsUrl(otpUrl);
+        await refreshWebSocketUrl();
       } catch {
         clearAllAuthData();
         setAuthState('unauthenticated');
@@ -324,7 +382,7 @@ export function useAuth(): UseAuthReturn {
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [authState, fetchOTPUrl]);
+  }, [authState, refreshWebSocketUrl]);
 
   // Phase 1: Initiate login — includes partner attribution params, resolving a
   // fresh per-user Scaleo token via the BFF proxy when needed (non-blocking).
@@ -342,6 +400,7 @@ export function useAuth(): UseAuthReturn {
   const logout = useCallback(() => {
     coreLogout();
     setAccounts([]);
+    activeAccountIdRef.current = null;
     setActiveAccountId(null);
     setWsUrl(undefined);
     setAuthState('unauthenticated');
@@ -361,6 +420,7 @@ export function useAuth(): UseAuthReturn {
         // Fetch OTP before updating accountId so reconnectKey and url are consistent
         const otpUrl = await fetchOTPUrl(accountId, authInfo);
         setActiveLoginId(accountId);
+        activeAccountIdRef.current = accountId;
         setActiveAccountId(accountId);
         setWsUrl(otpUrl);
       } catch (err) {
@@ -405,6 +465,7 @@ export function useAuth(): UseAuthReturn {
     activeAccount,
     activeAccountId,
     wsUrl,
+    refreshWebSocketUrl,
     login,
     signUp,
     logout,

@@ -15,12 +15,13 @@ export interface UseDerivWSOptions {
    * an account switch (must reconnect) from an OTP refresh (keep alive).
    */
   accountId?: string;
+  /** Fetch a fresh one-time URL before every authenticated reconnection. */
+  refreshUrl?: () => Promise<string>;
 }
 
 interface UseDerivWSReturn {
   ws: DerivWS | null;
   isConnected: boolean;
-  isExhausted: boolean;
   error: string | null;
 }
 
@@ -34,12 +35,13 @@ interface UseDerivWSReturn {
  * - OTP refresh (url changes, same accountId): updateUrl() only — live socket untouched
  */
 export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
-  const { url, accountId } = options ?? {};
+  const { url, accountId, refreshUrl } = options ?? {};
 
   const wsRef = useRef<DerivWS | null>(null);
   const listenersRef = useRef(new Set<() => void>());
+  const refreshUrlRef = useRef(refreshUrl);
+  refreshUrlRef.current = refreshUrl;
   const [isConnected, setIsConnected] = useState(false);
-  const [isExhausted, setIsExhausted] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const subscribe = useCallback((listener: () => void) => {
@@ -57,7 +59,12 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
   useEffect(() => {
     let disposed = false;
 
-    const instance = new DerivWS(url);
+    const instance = new DerivWS(
+      url,
+      url
+        ? () => refreshUrlRef.current?.() ?? Promise.resolve(url)
+        : undefined
+    );
     wsRef.current = instance;
     listenersRef.current.forEach((l) => l());
 
@@ -66,10 +73,6 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
         setIsConnected(connected);
         if (connected) setError(null);
       }
-    });
-
-    const unsubscribeExhausted = instance.onReconnectExhausted(() => {
-      if (!disposed) setIsExhausted(true);
     });
 
     instance.connect().catch((err) => {
@@ -82,9 +85,7 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
     return () => {
       disposed = true;
       setIsConnected(false);
-      setIsExhausted(false);
       unsubscribeState();
-      unsubscribeExhausted();
       instance.disconnect();
       wsRef.current = null;
       listeners.forEach((l) => l());
@@ -102,5 +103,5 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
 
   const ws = useSyncExternalStore(subscribe, getSnapshot, () => null);
 
-  return { ws, isConnected, isExhausted, error };
+  return { ws, isConnected, error };
 }

@@ -2,11 +2,11 @@ import { getPublicWsUrl } from '../config/urls';
 
 type MessageHandler = (data: Record<string, unknown>) => void;
 type ConnectionStateHandler = (connected: boolean) => void;
-type ReconnectExhaustedHandler = () => void;
 
 interface PendingRequest {
   resolve: (data: Record<string, unknown>) => void;
   reject: (error: Error) => void;
+  timeout: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -70,16 +70,19 @@ export class DerivWS {
   private subscriptionHandlers = new Map<string, MessageHandler>();
   private globalHandlers: MessageHandler[] = [];
   private connectionStateHandlers: ConnectionStateHandler[] = [];
-  private reconnectExhaustedHandlers: ReconnectExhaustedHandler[] = [];
   private reconnectAttempts = 0;
-  private maxReconnectAttempts = 5;
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
   private pingInterval: ReturnType<typeof setInterval> | null = null;
+  private pongTimeout: ReturnType<typeof setTimeout> | null = null;
   private url: string;
+  private readonly reconnectUrlProvider?: () => Promise<string>;
   private isConnecting = false;
+  private shouldReconnect = true;
+  private readonly requestTimeoutMs = 15_000;
 
-  constructor(url?: string) {
+  constructor(url?: string, reconnectUrlProvider?: () => Promise<string>) {
     this.url = url ?? getPublicWsUrl();
+    this.reconnectUrlProvider = reconnectUrlProvider;
   }
 
   /**
@@ -91,13 +94,6 @@ export class DerivWS {
     this.connectionStateHandlers.push(handler);
     return () => {
       this.connectionStateHandlers = this.connectionStateHandlers.filter((h) => h !== handler);
-    };
-  }
-
-  onReconnectExhausted(handler: ReconnectExhaustedHandler): () => void {
-    this.reconnectExhaustedHandlers.push(handler);
-    return () => {
-      this.reconnectExhaustedHandlers = this.reconnectExhaustedHandlers.filter((h) => h !== handler);
     };
   }
 
@@ -116,6 +112,7 @@ export class DerivWS {
   }
 
   connect(): Promise<void> {
+    this.shouldReconnect = true;
     if (this.ws?.readyState === WebSocket.OPEN) {
       return Promise.resolve();
     }
@@ -157,10 +154,43 @@ export class DerivWS {
         this.isConnecting = false;
         this.stopPing();
         this.subscriptionHandlers.clear();
+        this.rejectPendingRequests(
+          new Error('WebSocket connection closed before the request completed')
+        );
         this.notifyConnectionState(false);
         this.attemptReconnect();
       };
     });
+  }
+
+  private addPendingRequest(
+    reqId: number,
+    request: Omit<PendingRequest, 'timeout'>
+  ): void {
+    const timeout = setTimeout(() => {
+      const pending = this.pendingRequests.get(reqId);
+      if (!pending) return;
+      this.pendingRequests.delete(reqId);
+      pending.reject(new Error(`WebSocket request timed out after ${this.requestTimeoutMs} ms`));
+    }, this.requestTimeoutMs);
+    this.pendingRequests.set(reqId, { ...request, timeout });
+  }
+
+  private takePendingRequest(reqId: number): PendingRequest | undefined {
+    const pending = this.pendingRequests.get(reqId);
+    if (!pending) return undefined;
+    clearTimeout(pending.timeout);
+    this.pendingRequests.delete(reqId);
+    return pending;
+  }
+
+  private rejectPendingRequests(error: Error): void {
+    const pendingRequests = Array.from(this.pendingRequests.values());
+    this.pendingRequests.clear();
+    for (const pending of pendingRequests) {
+      clearTimeout(pending.timeout);
+      pending.reject(error);
+    }
   }
 
   /**
@@ -176,7 +206,7 @@ export class DerivWS {
       const reqId = ++this.reqIdCounter;
       const message = { ...payload, req_id: reqId };
 
-      this.pendingRequests.set(reqId, {
+      this.addPendingRequest(reqId, {
         resolve: resolve as (data: Record<string, unknown>) => void,
         reject,
       });
@@ -204,7 +234,7 @@ export class DerivWS {
       const reqId = ++this.reqIdCounter;
       const message = { ...payload, subscribe: 1, req_id: reqId };
 
-      this.pendingRequests.set(reqId, {
+      this.addPendingRequest(reqId, {
         resolve: (data) => {
           const subscriptionId = this.extractSubscriptionId(data);
           if (subscriptionId) {
@@ -242,17 +272,17 @@ export class DerivWS {
   }
 
   disconnect(): void {
+    this.shouldReconnect = false;
     this.stopPing();
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
     }
-    this.reconnectAttempts = this.maxReconnectAttempts; // prevent reconnect
     if (this.ws) {
       this.ws.close();
       this.ws = null;
     }
-    this.pendingRequests.clear();
+    this.rejectPendingRequests(new Error('WebSocket disconnected before the request completed'));
     this.subscriptionHandlers.clear();
   }
 
@@ -261,6 +291,11 @@ export class DerivWS {
   }
 
   private handleMessage(data: Record<string, unknown>): void {
+    if (data.msg_type === 'ping' && data.ping === 'pong' && this.pongTimeout) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = null;
+    }
+
     // Notify global handlers
     for (const handler of this.globalHandlers) {
       handler(data);
@@ -270,11 +305,8 @@ export class DerivWS {
 
     // Check for error
     if (data.error) {
-      if (reqId && this.pendingRequests.has(reqId)) {
-        const pending = this.pendingRequests.get(reqId)!;
-        this.pendingRequests.delete(reqId);
-        pending.reject(toDerivApiError(data));
-      }
+      const pending = reqId ? this.takePendingRequest(reqId) : undefined;
+      pending?.reject(toDerivApiError(data));
       return;
     }
 
@@ -285,11 +317,8 @@ export class DerivWS {
     }
 
     // Resolve pending one-shot request
-    if (reqId && this.pendingRequests.has(reqId)) {
-      const pending = this.pendingRequests.get(reqId)!;
-      this.pendingRequests.delete(reqId);
-      pending.resolve(data);
-    }
+    const pending = reqId ? this.takePendingRequest(reqId) : undefined;
+    pending?.resolve(data);
   }
 
   private extractSubscriptionId(data: Record<string, unknown>): string | null {
@@ -306,6 +335,11 @@ export class DerivWS {
   private startPing(): void {
     this.pingInterval = setInterval(() => {
       if (this.ws?.readyState === WebSocket.OPEN) {
+        if (this.pongTimeout) clearTimeout(this.pongTimeout);
+        this.pongTimeout = setTimeout(() => {
+          this.pongTimeout = null;
+          if (this.ws?.readyState === WebSocket.OPEN) this.ws.close();
+        }, 10_000);
         this.ws.send(JSON.stringify({ ping: 1 }));
       }
     }, 30000);
@@ -316,19 +350,34 @@ export class DerivWS {
       clearInterval(this.pingInterval);
       this.pingInterval = null;
     }
+    if (this.pongTimeout) {
+      clearTimeout(this.pongTimeout);
+      this.pongTimeout = null;
+    }
   }
 
   private attemptReconnect(): void {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      for (const handler of this.reconnectExhaustedHandlers) handler();
-      return;
-    }
+    if (!this.shouldReconnect || this.reconnectTimeout) return;
 
     this.reconnectAttempts++;
-    const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30000);
+    const delay = Math.min(1000 * Math.pow(2, Math.min(this.reconnectAttempts, 5)), 30000);
 
     this.reconnectTimeout = setTimeout(() => {
-      this.connect().catch(() => {});
+      this.reconnectTimeout = null;
+      void this.reconnect();
     }, delay);
+  }
+
+  private async reconnect(): Promise<void> {
+    if (!this.shouldReconnect) return;
+    try {
+      if (this.reconnectUrlProvider) {
+        this.updateUrl(await this.reconnectUrlProvider());
+      }
+      if (!this.shouldReconnect) return;
+      await this.connect();
+    } catch {
+      this.attemptReconnect();
+    }
   }
 }

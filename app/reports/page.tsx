@@ -39,9 +39,9 @@ export default function ReportsPage() {
   const logoSrc = useLogoSrc();
   const router = useRouter();
   const { localize } = useAppTranslations();
-  const { ws, isConnected, isExhausted, auth } = useDerivWSContext();
+  const { ws, isConnected, auth } = useDerivWSContext();
   const { authState, accounts, activeAccount, login, signUp, logout, switchAccount } = auth;
-  const trading = useDigitsTrading({ ws, isConnected, isExhausted, isAuthenticated: !!auth.wsUrl, onAuthWSFailed: logout });
+  const trading = useDigitsTrading({ ws, isConnected, isAuthenticated: !!auth.wsUrl });
   const digitContractLabels = getDigitContractLabels(localize);
 
   useEffect(() => {

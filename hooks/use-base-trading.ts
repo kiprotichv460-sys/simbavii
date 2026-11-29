@@ -13,11 +13,8 @@ export interface UseBaseTradingParams {
   /** Shared WebSocket instance from DerivWSProvider. */
   ws: DerivWS | null;
   isConnected: boolean;
-  /** True when the WS has exhausted all reconnect attempts. */
-  isExhausted?: boolean;
   /** True when the user is authenticated (wsUrl is set). Used to gate auth-only calls. */
   isAuthenticated: boolean;
-  onAuthWSFailed?: () => void;
   /** Contract types used to filter available symbols and duration limits. */
   contractTypes: string[];
 }
@@ -57,20 +54,10 @@ export interface UseBaseTradingReturn {
 export function useBaseTrading({
   ws,
   isConnected,
-  isExhausted,
   isAuthenticated,
-  onAuthWSFailed,
   contractTypes,
 }: UseBaseTradingParams): UseBaseTradingReturn {
   const { localize } = useAppTranslations();
-
-  // When the authenticated WS exhausts all reconnect attempts, fall back to
-  // the public WS by triggering logout.
-  useEffect(() => {
-    if (isExhausted && ws) {
-      onAuthWSFailed?.();
-    }
-  }, [isExhausted, ws, onAuthWSFailed]);
 
   const {
     symbols,

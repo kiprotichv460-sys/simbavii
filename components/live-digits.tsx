@@ -37,15 +37,13 @@ export function LiveDigits({
 }) {
   const providerLogo = useLogoSrc();
   const logoSrc = logoSrcOverride ?? providerLogo;
-  const { ws, isConnected, isExhausted, auth } = useDerivWSContext();
+  const { ws, isConnected, auth } = useDerivWSContext();
   const { authState, accounts, activeAccount, login, signUp, logout, switchAccount } = auth;
 
   const trading = useDigitsTrading({
     ws,
     isConnected,
-    isExhausted,
     isAuthenticated: !!auth.wsUrl,
-    onAuthWSFailed: logout,
   });
 
   return (

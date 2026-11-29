@@ -199,6 +199,13 @@ export function DigitsView({
   const digitTradeTypeOptions = getDigitTradeTypeOptions(localize);
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
   const [activeTab, setActiveTab] = useState<'trading' | 'mwecheche'>('trading');
+  const [mwechecheSymbolLocked, setMwechecheSymbolLocked] = useState(false);
+  const handleSymbolChange = useCallback(
+    (symbol: string) => {
+      if (!mwechecheSymbolLocked) selectSymbol(symbol);
+    },
+    [mwechecheSymbolLocked, selectSymbol]
+  );
 
   // Logged-out Buy opens the login/sign-up prompt instead of sending a buy that
   // would fail with a "Purchase Failed" toast. One gate covers every Buy
@@ -303,7 +310,7 @@ export function DigitsView({
         showPositionsLink={showPositionsLink}
         symbols={symbols}
         activeSymbol={activeSymbol}
-        selectSymbol={selectSymbol}
+        selectSymbol={handleSymbolChange}
         currentTick={currentTick}
         lastDigit={lastDigit}
         digitStats={digitStats}
@@ -395,7 +402,12 @@ export function DigitsView({
 
       {!editMode && (
         <div className={activeTab === 'mwecheche' ? 'block' : 'hidden'}>
-          <MwechecheTerminal symbols={symbols} />
+          <MwechecheTerminal
+            symbols={symbols}
+            activeSymbol={activeSymbol}
+            onSymbolChange={handleSymbolChange}
+            onSymbolLockChange={setMwechecheSymbolLocked}
+          />
         </div>
       )}
 
@@ -484,7 +496,7 @@ export function DigitsView({
                     <SymbolSelector
                       symbols={symbols}
                       activeSymbol={activeSymbol}
-                      onSymbolChange={selectSymbol}
+                      onSymbolChange={handleSymbolChange}
                     />
                     <div className="flex items-center justify-center min-h-24 sm:min-h-32">
                       <CurrentTickDisplay
@@ -557,7 +569,7 @@ export function DigitsView({
                   <SymbolSelector
                     symbols={symbols}
                     activeSymbol={activeSymbol}
-                    onSymbolChange={selectSymbol}
+                    onSymbolChange={handleSymbolChange}
                   />
                   <div className="flex flex-1 items-center justify-center min-h-32">
                     <CurrentTickDisplay

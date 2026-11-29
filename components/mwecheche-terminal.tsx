@@ -37,7 +37,7 @@ interface TradeLogEntry {
 }
 
 interface TradeSettings {
-  symbol: VolatilitySymbol;
+  symbol: string;
   direction: Direction;
   barrier: number;
   streak: number;
@@ -88,9 +88,19 @@ function formatClock(epoch: number): string {
   return new Date(epoch * 1000).toLocaleTimeString();
 }
 
-export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
+export function MwechecheTerminal({
+  symbols,
+  activeSymbol,
+  onSymbolChange,
+  onSymbolLockChange,
+}: {
+  symbols: ActiveSymbol[];
+  activeSymbol: ActiveSymbol | null;
+  onSymbolChange: (symbol: string) => void;
+  onSymbolLockChange: (locked: boolean) => void;
+}) {
   const { ws, isConnected, auth } = useDerivWSContext();
-  const [symbol, setSymbol] = useState<VolatilitySymbol>('1HZ10V');
+  const symbol = activeSymbol?.underlying_symbol ?? '1HZ10V';
   const [direction, setDirection] = useState<Direction>('OVER');
   const [barrier, setBarrier] = useState(2);
   const [streak, setStreak] = useState(3);
@@ -187,6 +197,11 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
   useEffect(() => {
     profitRef.current = profit;
   }, [profit]);
+
+  useEffect(() => {
+    onSymbolLockChange(botEnabled || tradeInProgress);
+    return () => onSymbolLockChange(false);
+  }, [botEnabled, onSymbolLockChange, tradeInProgress]);
 
   useEffect(() => {
     const socket = ws;
@@ -582,7 +597,8 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
   };
 
   const applySignal = (signal: Signal) => {
-    setSymbol(signal.symbol);
+    if (botEnabled || tradeInProgress) return;
+    onSymbolChange(signal.symbol);
     setDirection(signal.direction);
     if (signal.direction === 'OVER' && barrier === 9) setBarrier(8);
     if (signal.direction === 'UNDER' && barrier === 0) setBarrier(1);
@@ -598,14 +614,11 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
     latestReceivedAt === null ? null : Math.max(0, Math.floor((now - latestReceivedAt) / 1000));
   const selectedMarketName =
     symbols.find((item) => item.underlying_symbol === symbol)?.underlying_symbol_name ?? symbol;
-  const statusText =
-    streamStatus === 'streaming'
-      ? 'Streaming'
-      : streamStatus === 'connected'
-        ? 'Connected'
-        : streamStatus === 'connecting'
-          ? 'Connecting'
-          : 'Reconnecting';
+  const statusText = !isConnected
+    ? 'Reconnecting'
+    : streamStatus === 'streaming'
+      ? 'Connected · Live'
+      : 'Connected';
 
   return (
     <section className="mx-auto w-full max-w-7xl px-3 py-3 sm:px-4 sm:py-5">
@@ -618,7 +631,7 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
           <span className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3 py-1.5 text-sm">
             <span
               className={`h-2 w-2 rounded-full ${
-                streamStatus === 'streaming' ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
+                isConnected ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
               }`}
             />
             {statusText}
@@ -780,11 +793,17 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
                   className="h-10 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground disabled:opacity-60"
                   value={symbol}
                   disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => setSymbol(event.target.value as VolatilitySymbol)}
+                  onChange={(event) => onSymbolChange(event.target.value)}
                 >
-                  {VOLATILITY_SYMBOLS.map((item) => (
-                    <option key={item} value={item}>{item}</option>
-                  ))}
+                  {symbols.length > 0
+                    ? symbols.map((item) => (
+                        <option key={item.underlying_symbol} value={item.underlying_symbol}>
+                          {item.underlying_symbol_name}
+                        </option>
+                      ))
+                    : VOLATILITY_SYMBOLS.map((item) => (
+                        <option key={item} value={item}>{item}</option>
+                      ))}
                 </select>
               </label>
               <label className="space-y-1 text-xs text-muted-foreground">

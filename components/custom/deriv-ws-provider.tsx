@@ -10,7 +10,6 @@ import type { UseAuthReturn } from '@/hooks/use-auth';
 interface DerivWSContextValue {
   ws: DerivWS | null;
   isConnected: boolean;
-  isExhausted: boolean;
   auth: UseAuthReturn;
 }
 
@@ -23,9 +22,10 @@ const DerivWSContext = createContext<DerivWSContextValue | null>(null);
  */
 export function DerivWSProvider({ children }: { children: React.ReactNode }) {
   const auth = useAuth();
-  const { ws, isConnected, isExhausted } = useDerivWS({
+  const { ws, isConnected } = useDerivWS({
     url: auth.wsUrl,
     accountId: auth.activeAccountId ?? undefined,
+    refreshUrl: auth.wsUrl ? auth.refreshWebSocketUrl : undefined,
   });
   // Gate on wsUrl, not activeAccountId alone. An account is selected well before
   // its socket is authorized — it is restored from storage at mount and set by
@@ -42,7 +42,7 @@ export function DerivWSProvider({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <DerivWSContext.Provider value={{ ws, isConnected, isExhausted, auth }}>
+    <DerivWSContext.Provider value={{ ws, isConnected, auth }}>
       {children}
     </DerivWSContext.Provider>
   );
