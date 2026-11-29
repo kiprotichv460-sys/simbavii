@@ -4,8 +4,7 @@ import { FooterBar } from './footer';
 import { cn } from '@/lib/utils';
 
 /**
- * The bottom bar holding a pinned Buy button, above the "Powered by Deriv"
- * footer — the layout the App Builder gallery screenshots advertise.
+ * The bottom bar holding a pinned Buy button above the reserved footer band.
  *
  * Rendered **in flow** as the last `shrink-0` child of the mobile `h-dvh`
  * column, not `fixed`. That is deliberate: a fixed bar would need the scrolling

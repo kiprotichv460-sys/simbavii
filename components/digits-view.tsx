@@ -20,6 +20,7 @@ import { ConfigurableDigitsControls, ConfigurableBuyButton } from './configurabl
 import { TradeTypeChips } from '@/components/custom/trade-type-chips';
 import { SymbolSelector } from '@/components/custom/symbol-selector';
 import { ThemeToggle } from '@/components/custom/theme-toggle';
+import { MwechecheTerminal } from '@/components/mwecheche-terminal';
 import type {
   AuthState,
   DerivAccount,
@@ -197,6 +198,7 @@ export function DigitsView({
   const { localize, locale } = useAppTranslations();
   const digitTradeTypeOptions = getDigitTradeTypeOptions(localize);
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
+  const [activeTab, setActiveTab] = useState<'trading' | 'mwecheche'>('trading');
 
   // Logged-out Buy opens the login/sign-up prompt instead of sending a buy that
   // would fail with a "Purchase Failed" toast. One gate covers every Buy
@@ -255,7 +257,7 @@ export function DigitsView({
         onLogout={editMode ? noop : onLogout}
         onSwitchAccount={editMode ? noopAsync : onSwitchAccount}
         logoSrc={logoSrc}
-        appName={appName}
+        appName={appName ?? 'Burnitor Trader'}
         showAppName={showAppName}
         actions={<ThemeToggle />}
       />
@@ -352,6 +354,52 @@ export function DigitsView({
         headerEl
       )}
 
+      {!editMode && (
+        <div className="border-b border-border bg-background px-3 pt-3 sm:px-4">
+          <nav aria-label="Main navigation" className="mx-auto flex w-full max-w-7xl gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('trading')}
+              aria-current={activeTab === 'trading' ? 'page' : undefined}
+              className={`rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+                activeTab === 'trading'
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Trading
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('mwecheche')}
+              aria-current={activeTab === 'mwecheche' ? 'page' : undefined}
+              className={`rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+                activeTab === 'mwecheche'
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Mwecheche
+            </button>
+          </nav>
+          {activeTab === 'trading' && (
+            <div className="mx-auto w-full max-w-7xl px-1 pb-3 pt-2">
+              <h2 className="text-xl font-bold tracking-tight text-primary sm:text-2xl">
+                Welcome to Burnitor Trader
+              </h2>
+              <p className="mt-1 text-sm text-muted-foreground">Gold &amp; Black trading terminal</p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!editMode && (
+        <div className={activeTab === 'mwecheche' ? 'block' : 'hidden'}>
+          <MwechecheTerminal symbols={symbols} />
+        </div>
+      )}
+
+      <div className={activeTab === 'trading' ? 'block' : 'hidden'}>
       {appConfig ? (
         isMobile ? (
           /* No-code mobile layout: a single, reorderable column of blocks. */
@@ -565,8 +613,9 @@ export function DigitsView({
           )}
         </div>
       )}
+      </div>
 
-      {pinBuy ? (
+      {activeTab !== 'trading' ? null : pinBuy ? (
         <PinnedBuyBar
           editMode={editMode}
           rearrangeMode={rearrangeMode}

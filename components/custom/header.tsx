@@ -27,8 +27,8 @@ interface HeaderProps {
    *  the user provides a logo via the app builder (passed as a data URL via PREVIEW_BRANDING). */
   logoSrc?: string;
   /** App name used for the header text and the fallback logo letter when no logoSrc
-   *  is provided. Prefers the live preview / Customise name, then
-   *  NEXT_PUBLIC_DERIV_APP_NAME, then 'Deriv Trading'. */
+   *  is provided. Prefers the live preview / Customise name, then the configured
+   *  application name, then 'Burnitor Trader'. */
   appName?: string;
   /**
    * When false, hide the name text next to the logo. Defaults to the
@@ -58,7 +58,7 @@ function AccountLabel({ type }: { type: 'demo' | 'real' }) {
 
 function resolveHeaderAppName(appName?: string): string {
   const fromEnv = process.env.NEXT_PUBLIC_DERIV_APP_NAME?.trim();
-  return appName?.trim() || fromEnv || 'Deriv Trading';
+  return appName?.trim() || fromEnv || 'Burnitor Trader';
 }
 
 function resolveShowAppName(showAppName?: boolean): boolean {

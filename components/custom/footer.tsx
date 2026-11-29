@@ -1,34 +1,20 @@
 'use client';
 
-import { Localize } from '@deriv-com/translations';
-
 export function Footer() {
   return (
-    <footer className="w-full py-1 text-center">
-      <p className="text-xs tracking-wide text-muted-foreground">
-        <Localize i18n_default_text="Powered by" />{' '}
-        <span className="font-semibold text-foreground">
-          <Localize i18n_default_text="Deriv" />
-        </span>
-      </p>
-    </footer>
+    <footer className="w-full py-1 text-center" aria-hidden="true" />
   );
 }
 
 /**
  * The bottom band the footer lives in on the mobile no-code layout.
  *
- * Both Buy placements end in this one box, so toggling the pin never moves
- * "Powered by Deriv" or resizes the strip around it. They used to hard-code a
- * box each — the pinned bar rendered the footer flush at 24px while the
- * unpinned branch wrapped it in `py-2` — which shifted the footer by 8px as the
- * pin toggled.
+ * Both Buy placements end in this one box, so toggling the pin never changes
+ * the reserved bottom band. The branded footer content is intentionally hidden.
  *
- * The band keeps master's 40px footer region: `py-2` here (8 + 8) around the
- * footer's own 24px (`py-1` over a 16px line). That total is the contract — it
- * is what every mobile layout in this repo has always reserved at the bottom of
- * the screen, so the pinned and unpinned columns and the fixed footer on desktop
- * all read as the same product. Do not collapse it to the footer's bare 24px.
+ * The band keeps a consistent 24px reserved footer region: `py-2` here around
+ * the hidden footer's `py-1`. The pinned and unpinned mobile layouts therefore
+ * retain the same bottom spacing.
  *
  * `children` is the pinned Buy button, which sits above the footer inside the
  * same band (see PinnedBuyBar). Unpinned there is nothing to place, and the
