@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ActiveSymbol, TicksHistoryResponse } from '@deriv/core';
+import type { ActiveSymbol, BuyResponse, ProposalResponse, TicksHistoryResponse } from '@deriv/core';
 import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
 import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 
@@ -45,14 +45,6 @@ interface TradeSettings {
   multiplier: number;
   takeProfit: number;
   stopLoss: number;
-}
-
-interface DirectBuyResponse {
-  buy?: {
-    contract_id: number;
-    buy_price: number;
-    longcode: string;
-  };
 }
 
 interface ParsedTick {
@@ -266,20 +258,25 @@ export function MwechecheTerminal({
 
       let buyAccepted = false;
       try {
-        const parameters = {
+        const proposalResponse = await socket.send<ProposalResponse>({
+          proposal: 1,
           amount,
           basis: 'stake',
           contract_type: contractType,
           currency: 'USD',
           duration: 1,
           duration_unit: 't',
-          symbol: tradeSettings.symbol,
+          underlying_symbol: tradeSettings.symbol,
           ...(tradeBarrier === undefined ? {} : { barrier: String(tradeBarrier) }),
-        };
-        const response = await socket.send<DirectBuyResponse>({
-          buy: '1',
-          price: Number(amount.toFixed(2)),
-          parameters,
+        });
+        const proposal = proposalResponse.proposal;
+        if (!proposal?.id || !Number.isFinite(proposal.ask_price)) {
+          throw new Error('Deriv did not return a valid proposal for the purchase.');
+        }
+
+        const response = await socket.send<BuyResponse>({
+          buy: proposal.id,
+          price: String(proposal.ask_price),
         });
         const contractId = response.buy?.contract_id;
         if (!contractId) throw new Error('Deriv did not return a contract ID for the purchase.');
