@@ -294,16 +294,16 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
       try {
         const parameters = {
           contract_type: contractType,
-          symbol: settingsRef.current.symbol,
+          underlying_symbol: settingsRef.current.symbol,
           duration: 1,
           duration_unit: 't',
           basis: 'stake',
           amount: stakeAmount,
           currency: 'USD',
-          ...(tradeBarrier === undefined ? {} : { barrier: tradeBarrier }),
+          ...(tradeBarrier === undefined ? {} : { barrier: String(tradeBarrier) }),
         };
         const response = await socket.send<DirectBuyResponse>({
-          buy: 1,
+          buy: '1',
           price: stakeAmount,
           parameters,
         });
