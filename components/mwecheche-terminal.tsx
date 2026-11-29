@@ -43,6 +43,8 @@ interface TradeSettings {
   streak: number;
   baseStake: number;
   multiplier: number;
+  takeProfit: number;
+  stopLoss: number;
 }
 
 interface DirectBuyResponse {
@@ -103,6 +105,7 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
   const [tradeInProgress, setTradeInProgress] = useState(false);
   const [latestDigit, setLatestDigit] = useState<number | null>(null);
   const [latestEpoch, setLatestEpoch] = useState<number | null>(null);
+  const [latestReceivedAt, setLatestReceivedAt] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now());
   const [tickCount, setTickCount] = useState(0);
   const [digits, setDigits] = useState<number[]>([]);
@@ -119,6 +122,8 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
     streak,
     baseStake: Number(baseStake),
     multiplier: Number(multiplier),
+    takeProfit: Number(takeProfit),
+    stopLoss: Number(stopLoss),
   });
   settingsRef.current = {
     symbol,
@@ -127,6 +132,8 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
     streak,
     baseStake: Number(baseStake),
     multiplier: Number(multiplier),
+    takeProfit: Number(takeProfit),
+    stopLoss: Number(stopLoss),
   };
 
   const phaseRef = useRef<BotPhase>('main');
@@ -139,6 +146,8 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
   const tickCountRef = useRef(0);
   const logIdRef = useRef(0);
   const digitWindowRef = useRef<number[]>([]);
+  const streamTaskRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingTickForgetRef = useRef<Promise<void> | null>(null);
   const mainSymbolPipSize = useMemo(
     () => new Map(symbols.map((item) => [item.underlying_symbol, item.pip_size])),
     [symbols]
@@ -188,127 +197,78 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
 
     let disposed = false;
     let unsubscribe: (() => Promise<void>) | null = null;
+    const previousStreamTask = streamTaskRef.current;
     setStreamStatus('connecting');
     setErrorMessage(null);
 
-    const pipSize = pipSizeFromPip(mainSymbolPipSize.get(symbol) ?? 0.01);
+    const symbolPip = mainSymbolPipSize.get(symbol);
+    const pipSize = pipSizeFromPip(symbolPip ?? 0.01);
+    tickCountRef.current = 0;
+    digitWindowRef.current = [];
+    setTickCount(0);
+    setDigits([]);
+    setLatestDigit(null);
+    setLatestEpoch(null);
+    setLatestReceivedAt(null);
+
     const appendDigit = (digit: number) => {
       digitWindowRef.current = [...digitWindowRef.current, digit].slice(-100);
       setDigits(digitWindowRef.current);
     };
 
-    const startStream = async () => {
-      try {
-        const history = await socket.send<TicksHistoryResponse>({
-          ticks_history: symbol,
-          end: 'latest',
-          count: 100,
-          style: 'ticks',
-        });
-        if (disposed) return;
-        const historyDigits = (history.history?.prices ?? []).map((price) =>
-          getLastDigit(price, pipSize)
-        );
-        digitWindowRef.current = historyDigits.slice(-100);
-        setDigits(digitWindowRef.current);
-
-        const subscription = await socket.subscribe({ ticks: symbol }, (data) => {
-          const tick = getParsedTick(data);
-          if (!tick || tick.symbol !== symbol) return;
-          const tickPipSize = tick.pipSize
-            ? pipSizeFromPip(tick.pipSize)
-            : pipSize;
-          const digit = getLastDigit(tick.quote, tickPipSize);
-          appendDigit(digit);
-          setLatestDigit(digit);
-          setLatestEpoch(tick.epoch);
-          tickCountRef.current += 1;
-          setTickCount(tickCountRef.current);
-          setStreamStatus('streaming');
-
-          if (!botEnabledRef.current || tradeInProgressRef.current) return;
-          const settings = settingsRef.current;
-          if (settings.symbol !== tick.symbol) return;
-
-          if (phaseRef.current === 'recovery') {
-            const contractType = digit % 2 === 0 ? 'DIGITEVEN' : 'DIGITODD';
-            void executeTrade(contractType, recoveryStakeRef.current, undefined);
-            return;
-          }
-
-          const onChosenSide =
-            settings.direction === 'OVER' ? digit > settings.barrier : digit < settings.barrier;
-          const onOppositeSide = !onChosenSide;
-          if (onChosenSide) {
-            streakRef.current += 1;
-            if (streakRef.current >= settings.streak) armedRef.current = true;
-            return;
-          }
-
-          if (armedRef.current) {
-            const contractType = settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-            streakRef.current = 0;
-            armedRef.current = false;
-            void executeTrade(contractType, settings.baseStake, settings.barrier);
-          } else if (onOppositeSide) {
-            streakRef.current = 0;
-          }
-        });
-        if (disposed) {
-          await subscription.unsubscribe();
-          return;
-        }
-        unsubscribe = subscription.unsubscribe;
-        setStreamStatus(tickCountRef.current > 0 ? 'streaming' : 'connected');
-      } catch (error) {
-        if (disposed) return;
-        const message = getErrorMessage(error);
-        setStreamStatus('reconnecting');
-        setErrorMessage(message);
-        addLog(`Tick stream failed: ${message}`, 'negative');
-      }
-    };
-
     const executeTrade = async (
       contractType: 'DIGITOVER' | 'DIGITUNDER' | 'DIGITEVEN' | 'DIGITODD',
       stakeAmount: number,
-      tradeBarrier?: number
+      tradeBarrier: number | undefined,
+      entryDigit: number,
+      phaseAtEntry: BotPhase
     ) => {
       if (tradeInProgressRef.current || !botEnabledRef.current) return;
       if (!auth.wsUrl) {
         setErrorMessage('Log in to your Deriv account before starting the bot.');
-        setBotEnabled(false);
         return;
       }
       if (!Number.isFinite(stakeAmount) || stakeAmount <= 0) {
         setErrorMessage('Stake must be greater than zero.');
-        setBotEnabled(false);
+        return;
+      }
+      if (
+        (contractType === 'DIGITOVER' && tradeBarrier === 9) ||
+        (contractType === 'DIGITUNDER' && tradeBarrier === 0)
+      ) {
+        setErrorMessage(`Barrier ${tradeBarrier} is invalid for ${contractType}.`);
+        addLog(`BUY rejected · invalid ${contractType} barrier ${tradeBarrier}.`, 'negative');
         return;
       }
 
+      const amount = Number(Math.max(0.35, stakeAmount).toFixed(2));
+      const tradeSettings = settingsRef.current;
+      const contractLabel = contractType;
       tradeInProgressRef.current = true;
       setTradeInProgress(true);
-      const contractLabel = contractType.replace('DIGIT', '');
-      addLog(`Buying ${contractLabel} on ${settingsRef.current.symbol} for $${stakeAmount.toFixed(2)}.`);
+      setErrorMessage(null);
+      addLog(`BUY ${contractLabel} · digit ${entryDigit} · stake $${amount.toFixed(2)}.`);
 
+      let buyAccepted = false;
       try {
         const parameters = {
+          amount,
+          basis: 'stake',
           contract_type: contractType,
-          underlying_symbol: settingsRef.current.symbol,
+          currency: 'USD',
           duration: 1,
           duration_unit: 't',
-          basis: 'stake',
-          amount: stakeAmount,
-          currency: 'USD',
+          symbol: tradeSettings.symbol,
           ...(tradeBarrier === undefined ? {} : { barrier: String(tradeBarrier) }),
         };
         const response = await socket.send<DirectBuyResponse>({
           buy: '1',
-          price: stakeAmount,
+          price: Number(amount.toFixed(2)),
           parameters,
         });
         const contractId = response.buy?.contract_id;
         if (!contractId) throw new Error('Deriv did not return a contract ID for the purchase.');
+        buyAccepted = true;
 
         let settled = false;
         let unsubscribeContract: (() => Promise<void>) | null = null;
@@ -330,48 +290,48 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
             profitRef.current = nextProfit;
             setProfit(nextProfit);
             addLog(
-              `${contractLabel} ${won ? 'won' : 'lost'}: ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`,
+              `${contractLabel} ${won ? 'WIN' : 'LOSS'} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`,
               won ? 'positive' : 'negative'
             );
             tradeInProgressRef.current = false;
             setTradeInProgress(false);
 
-            if (phaseRef.current === 'main') {
+            if (phaseAtEntry === 'main') {
               if (!won) {
                 phaseRef.current = 'recovery';
-                recoveryStakeRef.current = settingsRef.current.baseStake;
+                recoveryStakeRef.current = tradeSettings.baseStake;
                 setPhase('recovery');
-                setRecoveryStake(settingsRef.current.baseStake);
-                addLog('Main entry lost. Waiting for the next tick to start even/odd recovery.');
+                setRecoveryStake(tradeSettings.baseStake);
+                addLog(`Phase 2 · next tick uses DIGITODD/DIGITEVEN · stake $${tradeSettings.baseStake.toFixed(2)}.`);
               }
             } else if (won) {
               phaseRef.current = 'main';
-              recoveryStakeRef.current = settingsRef.current.baseStake;
+              recoveryStakeRef.current = tradeSettings.baseStake;
               setPhase('main');
-              setRecoveryStake(settingsRef.current.baseStake);
-              addLog('Recovery won. Stake reset to base; returned to main entry.', 'positive');
+              setRecoveryStake(tradeSettings.baseStake);
+              addLog(`Recovery WIN · stake reset to $${tradeSettings.baseStake.toFixed(2)} · Phase 1.`, 'positive');
             } else {
-              const nextStake = recoveryStakeRef.current * settingsRef.current.multiplier;
+              const nextStake = recoveryStakeRef.current * tradeSettings.multiplier;
               recoveryStakeRef.current = nextStake;
               setRecoveryStake(nextStake);
-              addLog(`Recovery lost. Next recovery stake: $${nextStake.toFixed(2)}.`);
+              addLog(`Recovery LOSS · next stake $${nextStake.toFixed(2)}.`);
             }
 
-            const target = Number(takeProfit);
-            const limit = Number(stopLoss);
+            const target = tradeSettings.takeProfit;
+            const limit = tradeSettings.stopLoss;
             if (target > 0 && nextProfit >= target) {
               botEnabledRef.current = false;
               setBotEnabled(false);
-              addLog(`Take profit reached ($${nextProfit.toFixed(2)}). Bot stopped.`, 'positive');
+              addLog(`TP reached · P/L $${nextProfit.toFixed(2)} · bot stopped.`, 'positive');
             } else if (limit > 0 && nextProfit <= -limit) {
               botEnabledRef.current = false;
               setBotEnabled(false);
-              addLog(`Stop loss reached ($${nextProfit.toFixed(2)}). Bot stopped.`, 'negative');
+              addLog(`SL reached · P/L $${nextProfit.toFixed(2)} · bot stopped.`, 'negative');
             }
 
             if (unsubscribeContract) {
               void unsubscribeContract().catch((error: unknown) => {
-                addLog(`Could not close contract stream: ${getErrorMessage(error)}`, 'negative');
+                addLog(`Contract stream close failed · ${getErrorMessage(error)}.`, 'negative');
               });
             }
           }
@@ -382,24 +342,130 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
         const message = getErrorMessage(error);
         tradeInProgressRef.current = false;
         setTradeInProgress(false);
-        botEnabledRef.current = false;
-        setBotEnabled(false);
         setErrorMessage(message);
-        addLog(`Trade failed: ${message}. Bot stopped.`, 'negative');
+        addLog(
+          `${buyAccepted ? 'Settlement stream failed' : 'BUY rejected'} · ${message}.`,
+          'negative'
+        );
       }
     };
 
-    void startStream();
+    const startStream = async () => {
+      try {
+        await previousStreamTask;
+        const pendingForget = pendingTickForgetRef.current;
+        if (pendingForget) {
+          await pendingForget;
+          if (pendingTickForgetRef.current === pendingForget) pendingTickForgetRef.current = null;
+        }
+        if (disposed) return;
+
+        const subscription = await socket.subscribe({ ticks: symbol }, (data) => {
+          if (disposed || data.msg_type !== 'tick' || settingsRef.current.symbol !== symbol) return;
+          const tick = getParsedTick(data);
+          if (!tick || tick.symbol !== symbol) return;
+          const tickPipSize = tick.pipSize ?? pipSize;
+          const digit = getLastDigit(tick.quote, tickPipSize);
+          appendDigit(digit);
+          setLatestDigit(digit);
+          setLatestEpoch(tick.epoch);
+          const receivedAt = Date.now();
+          setLatestReceivedAt(receivedAt);
+          setNow(receivedAt);
+          tickCountRef.current += 1;
+          setTickCount(tickCountRef.current);
+          setStreamStatus('streaming');
+
+          if (!botEnabledRef.current || tradeInProgressRef.current) return;
+          const settings = settingsRef.current;
+
+          if (phaseRef.current === 'recovery') {
+            const contractType = digit % 2 === 0 ? 'DIGITEVEN' : 'DIGITODD';
+            addLog(`Recovery · digit ${digit} ${digit % 2 === 0 ? 'EVEN' : 'ODD'}.`);
+            void executeTrade(
+              contractType,
+              recoveryStakeRef.current,
+              undefined,
+              digit,
+              'recovery'
+            );
+            return;
+          }
+
+          const onChosenSide =
+            settings.direction === 'OVER' ? digit > settings.barrier : digit < settings.barrier;
+          if (onChosenSide) {
+            if (armedRef.current) {
+              addLog(`Digit ${digit} · streak ${settings.streak}/${settings.streak} · confirmation pending.`);
+              return;
+            }
+            streakRef.current += 1;
+            addLog(`Digit ${digit} · ${settings.direction} streak ${streakRef.current}/${settings.streak}.`);
+            if (streakRef.current >= settings.streak) {
+              armedRef.current = true;
+              addLog(`Digit ${digit} · streak ${settings.streak}/${settings.streak} · waiting for 1 opposite-side confirmation.`);
+            }
+            return;
+          }
+
+          if (armedRef.current) {
+            const contractType = settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+            addLog(`Digit ${digit} · confirmation ✓ · ${settings.direction} ${settings.streak}/${settings.streak}.`, 'positive');
+            streakRef.current = 0;
+            armedRef.current = false;
+            void executeTrade(contractType, settings.baseStake, settings.barrier, digit, 'main');
+          } else if (streakRef.current > 0) {
+            addLog(`Digit ${digit} · streak ${streakRef.current}/${settings.streak} → 0 (break).`);
+            streakRef.current = 0;
+          }
+        });
+        if (disposed) {
+          await subscription.unsubscribe();
+          return;
+        }
+        unsubscribe = subscription.unsubscribe;
+        setStreamStatus(tickCountRef.current > 0 ? 'streaming' : 'connected');
+        const tickCountAtHistoryRequest = tickCountRef.current;
+        void socket.send<TicksHistoryResponse>({
+          ticks_history: symbol,
+          end: 'latest',
+          count: 100,
+          style: 'ticks',
+        }).then((history) => {
+          if (
+            disposed ||
+            settingsRef.current.symbol !== symbol ||
+            tickCountRef.current !== tickCountAtHistoryRequest
+          ) return;
+          digitWindowRef.current = (history.history?.prices ?? [])
+            .map((price) => getLastDigit(price, pipSize))
+            .slice(-100);
+          setDigits(digitWindowRef.current);
+        }).catch((error: unknown) => {
+          if (disposed) return;
+          const message = getErrorMessage(error);
+          setErrorMessage(`Tick history unavailable: ${message}`);
+          addLog(`Tick history unavailable · ${message}.`, 'negative');
+        });
+      } catch (error) {
+        if (disposed) return;
+        const message = getErrorMessage(error);
+        setStreamStatus('reconnecting');
+        setErrorMessage(message);
+        addLog(`Tick stream failed · ${message}.`, 'negative');
+      }
+    };
+
+    const streamTask = startStream();
+    streamTaskRef.current = streamTask;
     return () => {
       disposed = true;
       if (unsubscribe) {
-        void unsubscribe().catch((error: unknown) => {
-          console.error('[MwechecheTerminal] Failed to unsubscribe from ticks', error);
-        });
+        pendingTickForgetRef.current = unsubscribe();
       }
       setStreamStatus('reconnecting');
     };
-  }, [addLog, auth.wsUrl, isConnected, mainSymbolPipSize, symbol, takeProfit, stopLoss, ws]);
+  }, [addLog, auth.wsUrl, isConnected, mainSymbolPipSize, symbol, ws]);
 
   const scanSignals = async () => {
     if (!ws || !isConnected) {
@@ -412,37 +478,52 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
     try {
       const results = await Promise.all(
         VOLATILITY_SYMBOLS.map(async (candidate) => {
+          const marketPipSize = mainSymbolPipSize.get(candidate);
+          if (marketPipSize === undefined) {
+            throw new Error(`Precision metadata is unavailable for ${candidate}.`);
+          }
           const history = await ws.send<TicksHistoryResponse>({
             ticks_history: candidate,
             end: 'latest',
             count: 100,
             style: 'ticks',
           });
-          const decimals = pipSizeFromPip(mainSymbolPipSize.get(candidate) ?? 0.01);
+          const decimals = pipSizeFromPip(marketPipSize);
           const observedDigits = (history.history?.prices ?? []).map((price) =>
             getLastDigit(price, decimals)
           );
-          if (observedDigits.length === 0) return [];
-
-          const lowCount = observedDigits.filter((digit) => digit <= 2).length;
-          const highCount = observedDigits.filter((digit) => digit >= 7).length;
-          const lowPercent = (lowCount / observedDigits.length) * 100;
-          const highPercent = (highCount / observedDigits.length) * 100;
-          const candidates: Signal[] = [];
-          if (lowPercent < 10) {
-            candidates.push({ symbol: candidate, direction: 'OVER', rareGroupPercent: lowPercent });
+          if (observedDigits.length !== 100) {
+            throw new Error(`${candidate} returned ${observedDigits.length} of 100 requested ticks.`);
           }
-          if (highPercent < 10) {
-            candidates.push({ symbol: candidate, direction: 'UNDER', rareGroupPercent: highPercent });
+
+          const digitPercentages = Array.from({ length: 10 }, (_, digit) =>
+            (observedDigits.filter((observedDigit) => observedDigit === digit).length / 100) * 100
+          );
+          const lowDigitPercentages = digitPercentages.slice(0, 3);
+          const highDigitPercentages = digitPercentages.slice(7, 10);
+          const candidates: Signal[] = [];
+          if (lowDigitPercentages.every((percentage) => percentage < 10)) {
+            candidates.push({
+              symbol: candidate,
+              direction: 'OVER',
+              rareGroupPercent: Math.max(...lowDigitPercentages),
+            });
+          }
+          if (highDigitPercentages.every((percentage) => percentage < 10)) {
+            candidates.push({
+              symbol: candidate,
+              direction: 'UNDER',
+              rareGroupPercent: Math.max(...highDigitPercentages),
+            });
           }
           return candidates;
         })
       );
       setSignals(results.flat());
       if (results.every((result) => result.length === 0)) {
-        addLog('Signal scan complete: no volatility met the under-10% digit-group condition.');
+        addLog('Signal scan complete · no market has each target digit below 10%.');
       } else {
-        addLog(`Signal scan complete: ${results.flat().length} recommendation(s) found.`, 'positive');
+        addLog(`Signal scan complete · ${results.flat().length} recommendation(s).`, 'positive');
       }
     } catch (error) {
       const message = getErrorMessage(error);
@@ -476,6 +557,18 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
       setErrorMessage('Enter a valid martingale multiplier greater than zero.');
       return;
     }
+    if (
+      !Number.isInteger(barrier) ||
+      (direction === 'OVER' && (barrier < 0 || barrier > 8)) ||
+      (direction === 'UNDER' && (barrier < 1 || barrier > 9))
+    ) {
+      setErrorMessage(`Enter a valid ${direction} barrier (${direction === 'OVER' ? '0–8' : '1–9'}).`);
+      return;
+    }
+    if (!Number.isInteger(streak) || streak < 1) {
+      setErrorMessage('Enter a whole-number streak count of at least 1.');
+      return;
+    }
     setErrorMessage(null);
     phaseRef.current = 'main';
     setPhase('main');
@@ -491,8 +584,10 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
   const applySignal = (signal: Signal) => {
     setSymbol(signal.symbol);
     setDirection(signal.direction);
+    if (signal.direction === 'OVER' && barrier === 9) setBarrier(8);
+    if (signal.direction === 'UNDER' && barrier === 0) setBarrier(1);
     setSignals([]);
-    addLog(`Applied ${signal.direction} recommendation for ${signal.symbol}.`, 'positive');
+    addLog(`Applied ${signal.symbol} ${signal.direction} signal · tick stream switching.`, 'positive');
   };
 
   const digitCounts = useMemo(
@@ -500,7 +595,7 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
     [digits]
   );
   const lastTickAge =
-    latestEpoch === null ? null : Math.max(0, Math.floor((now - latestEpoch * 1000) / 1000));
+    latestReceivedAt === null ? null : Math.max(0, Math.floor((now - latestReceivedAt) / 1000));
   const selectedMarketName =
     symbols.find((item) => item.underlying_symbol === symbol)?.underlying_symbol_name ?? symbol;
   const statusText =
@@ -698,19 +793,28 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
                   className="h-10 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground disabled:opacity-60"
                   value={direction}
                   disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => setDirection(event.target.value as Direction)}
+                  onChange={(event) => {
+                    const nextDirection = event.target.value as Direction;
+                    setDirection(nextDirection);
+                    if (nextDirection === 'OVER' && barrier === 9) setBarrier(8);
+                    if (nextDirection === 'UNDER' && barrier === 0) setBarrier(1);
+                  }}
                 >
                   <option value="OVER">OVER</option>
                   <option value="UNDER">UNDER</option>
                 </select>
               </label>
               <label className="space-y-1 text-xs text-muted-foreground">
-                Barrier (0–9)
+                Barrier ({direction === 'OVER' ? '0–8' : '1–9'})
                 <input
                   className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                  type="number" min="0" max="9" step="1" value={barrier}
+                  type="number" min={direction === 'OVER' ? '0' : '1'} max={direction === 'OVER' ? '8' : '9'} step="1" value={barrier}
                   disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => setBarrier(Math.max(0, Math.min(9, Number(event.target.value))))}
+                  onChange={(event) => {
+                    const min = direction === 'OVER' ? 0 : 1;
+                    const max = direction === 'OVER' ? 8 : 9;
+                    setBarrier(Math.max(min, Math.min(max, Math.trunc(Number(event.target.value)))));
+                  }}
                 />
               </label>
               <label className="space-y-1 text-xs text-muted-foreground">
@@ -786,7 +890,7 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
               <div>
                 <h3 className="font-semibold text-foreground">Signal 🚦</h3>
                 <p className="text-xs text-muted-foreground">
-                  Scans the last 100 ticks on all listed volatility indices.
+                  Scans each digit's share of the last 100 ticks on every listed volatility index.
                 </p>
               </div>
               <button
@@ -805,7 +909,7 @@ export function MwechecheTerminal({ symbols }: { symbols: ActiveSymbol[] }) {
                     <div>
                       <p className="text-sm font-semibold text-foreground">{signal.symbol} · {signal.direction}</p>
                       <p className="text-xs text-muted-foreground">
-                        Digits {signal.direction === 'OVER' ? '0–2' : '7–9'}: {signal.rareGroupPercent.toFixed(1)}%
+                        Digits {signal.direction === 'OVER' ? '0–2' : '7–9'} each &lt;10% · max {signal.rareGroupPercent.toFixed(1)}%
                       </p>
                     </div>
                     <button
