@@ -54,10 +54,10 @@ npm run dev
 
 The app is available at `http://localhost:3000`.
 
-## Step 4: Build for Production
+## Step 4: Deploy to Vercel or Build for Production
 
 ```bash
 npm run build
 ```
 
-This produces a fully static export in the `/out` directory. Serve the contents of `/out` from any web server or static file host.
+This builds the Next.js app. To deploy on Vercel, import this repository and use the **Next.js** framework preset (Vercel detects it automatically). Keep the project root at the repository root and leave the build and output directory settings at their defaults; this project does not generate an `/out` directory. Add the required `NEXT_PUBLIC_*` environment variables in the Vercel project settings before deploying, then redeploy after changing them.
