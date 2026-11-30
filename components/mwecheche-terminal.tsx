@@ -112,7 +112,6 @@ export function MwechecheTerminal({
   const [botEnabled, setBotEnabled] = useState(false);
   const [phase, setPhase] = useState<BotPhase>('main');
   const [recoveryStake, setRecoveryStake] = useState(1);
-  const [currentStake, setCurrentStake] = useState(1);
   const [profit, setProfit] = useState(0);
   const [tradeInProgress, setTradeInProgress] = useState(false);
   const [latestDigit, setLatestDigit] = useState<number | null>(null);
@@ -162,11 +161,8 @@ export function MwechecheTerminal({
   const botEnabledRef = useRef(false);
   const tradeInProgressRef = useRef(false);
   const recoveryStakeRef = useRef(1);
-  const currentStakeRef = useRef(1);
-  const martingaleStepRef = useRef(1);
   const profitRef = useRef(0);
   const streakRef = useRef(0);
-  const sequenceTickCountRef = useRef(0);
   const lossConfirmationCountRef = useRef(0);
   const armedRef = useRef(false);
   const tickCountRef = useRef(0);
@@ -203,7 +199,6 @@ export function MwechecheTerminal({
     if (!botEnabled) {
       streakRef.current = 0;
       armedRef.current = false;
-      sequenceTickCountRef.current = 0;
       lossConfirmationCountRef.current = 0;
     }
   }, [botEnabled]);
@@ -241,7 +236,6 @@ export function MwechecheTerminal({
     const symbolPip = mainSymbolPipSize.get(symbol);
     const pipSize = pipSizeFromPip(symbolPip ?? 0.01);
     tickCountRef.current = 0;
-    sequenceTickCountRef.current = 0;
     lossConfirmationCountRef.current = 0;
     digitWindowRef.current = [];
     setTickCount(0);
@@ -284,13 +278,12 @@ export function MwechecheTerminal({
       const amount = Number(Math.max(0.35, stakeAmount).toFixed(2));
       const tradeSettings = settingsRef.current;
       const contractLabel = contractType;
-      const martingaleStep = martingaleStepRef.current;
       tradeInProgressRef.current = true;
       setTradeInProgress(true);
       setErrorMessage(null);
       addLog(
         mode === 'kingsbviii'
-          ? `BUY ${contractLabel} · ${triggerStep === undefined ? '' : `trigger #${triggerStep} · `}Martingale step #${martingaleStep} · digit ${entryDigit} · stake $${amount.toFixed(2)}.`
+          ? `BUY ${contractLabel} · ${triggerStep === undefined ? '' : `cycle digit ${triggerStep}/4 · `}digit ${entryDigit} · stake $${amount.toFixed(2)}.`
           : `BUY ${contractLabel} · digit ${entryDigit} · stake $${amount.toFixed(2)}.`
       );
 
@@ -339,56 +332,34 @@ export function MwechecheTerminal({
             const nextProfit = profitRef.current + (Number.isFinite(result) ? result : 0);
             profitRef.current = nextProfit;
             setProfit(nextProfit);
-            const closesLossCycleAsWin =
-              mode === 'kingsbviii' &&
-              won &&
-              triggerStep !== 4 &&
-              lossConfirmationCountRef.current > 0;
             addLog(
               mode === 'kingsbviii'
-                ? `${contractLabel} ${won ? 'WIN' : 'LOSS'} · ${triggerStep === undefined ? '' : `trigger #${triggerStep} · `}Martingale step #${martingaleStep} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`
+                ? `CONTRACT ${contractLabel} ${won ? 'WIN' : 'LOSS'} · #${contractId} · ${triggerStep === undefined ? '' : `cycle digit ${triggerStep}/4 · `}digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`
                 : `${contractLabel} ${won ? 'WIN' : 'LOSS'} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`,
               won ? 'positive' : 'negative'
             );
-            if (closesLossCycleAsWin) {
-              const closedProgress = lossConfirmationCountRef.current;
-              addLog(
-                `WIN · loss cycle closed at ${closedProgress}/4 · winning contract · counter reset to 0/4 · stake reset to $${tradeSettings.baseStake.toFixed(2)}.`,
-                'positive'
-              );
-            }
             tradeInProgressRef.current = false;
             setTradeInProgress(false);
 
-            if (mode === 'kingsbviii') {
-              if (won) {
-                currentStakeRef.current = tradeSettings.baseStake;
-                setCurrentStake(tradeSettings.baseStake);
-                martingaleStepRef.current = 1;
-                sequenceTickCountRef.current = 0;
-                lossConfirmationCountRef.current = 0;
-              }
-            } else if (phaseAtEntry === 'main') {
-              if (!won) {
-                sequenceTickCountRef.current = 0;
+            if (mode !== 'kingsbviii') {
+              if (phaseAtEntry === 'main' && !won) {
                 phaseRef.current = 'recovery';
                 recoveryStakeRef.current = tradeSettings.baseStake;
                 setPhase('recovery');
                 setRecoveryStake(tradeSettings.baseStake);
                 addLog(`Phase 2 · next tick uses DIGITODD/DIGITEVEN · stake $${tradeSettings.baseStake.toFixed(2)}.`);
+              } else if (phaseAtEntry === 'recovery' && won) {
+                phaseRef.current = 'main';
+                recoveryStakeRef.current = tradeSettings.baseStake;
+                setPhase('main');
+                setRecoveryStake(tradeSettings.baseStake);
+                addLog(`Recovery WIN · stake reset to $${tradeSettings.baseStake.toFixed(2)} · Phase 1.`, 'positive');
+              } else if (phaseAtEntry === 'recovery') {
+                const nextStake = recoveryStakeRef.current * tradeSettings.multiplier;
+                recoveryStakeRef.current = nextStake;
+                setRecoveryStake(nextStake);
+                addLog(`Recovery LOSS · next stake $${nextStake.toFixed(2)}.`);
               }
-            } else if (won) {
-              sequenceTickCountRef.current = 0;
-              phaseRef.current = 'main';
-              recoveryStakeRef.current = tradeSettings.baseStake;
-              setPhase('main');
-              setRecoveryStake(tradeSettings.baseStake);
-              addLog(`Recovery WIN · stake reset to $${tradeSettings.baseStake.toFixed(2)} · Phase 1.`, 'positive');
-            } else {
-              const nextStake = recoveryStakeRef.current * tradeSettings.multiplier;
-              recoveryStakeRef.current = nextStake;
-              setRecoveryStake(nextStake);
-              addLog(`Recovery LOSS · next stake $${nextStake.toFixed(2)}.`);
             }
 
             const target = tradeSettings.takeProfit;
@@ -417,8 +388,7 @@ export function MwechecheTerminal({
         const message = getErrorMessage(error);
         tradeInProgressRef.current = false;
         setTradeInProgress(false);
-        sequenceTickCountRef.current = 0;
-        lossConfirmationCountRef.current = 0;
+        if (mode !== 'kingsbviii') lossConfirmationCountRef.current = 0;
         setErrorMessage(message);
         addLog(
           `${buyAccepted ? 'Settlement stream failed' : 'BUY rejected'} · ${message}.`,
@@ -464,15 +434,6 @@ export function MwechecheTerminal({
             settings.direction === 'OVER' ? digit <= settings.barrier : digit >= settings.barrier;
 
           if (mode === 'kingsbviii' && settings.ignoredDigits.includes(digit)) {
-            if (sequenceMode) {
-              sequenceTickCountRef.current = 0;
-              if (lossConfirmationCountRef.current > 0) {
-                addLog(
-                  `Loss cycle canceled · ${lossConfirmationCountRef.current}/4 → 0/4 · digit ${digit} ignored.`
-                );
-              }
-              lossConfirmationCountRef.current = 0;
-            }
             streakRef.current = 0;
             armedRef.current = false;
             addLog(`Digit ${digit} · ignored by Skip/Ignore filter.`);
@@ -484,7 +445,6 @@ export function MwechecheTerminal({
               lossConfirmationCountRef.current += 1;
               const side = settings.direction === 'OVER' ? 'Under' : 'Over';
               const confirmationCount = lossConfirmationCountRef.current;
-              sequenceTickCountRef.current = confirmationCount;
               if (confirmationCount < 4) {
                 addLog(
                   `Loss cycle open · ${confirmationCount}/4 ${side.toLowerCase()}-side digit${confirmationCount === 1 ? '' : 's'} · digit ${digit}.`,
@@ -493,22 +453,15 @@ export function MwechecheTerminal({
               }
               if (confirmationCount === 4) {
                 lossConfirmationCountRef.current = 0;
-                currentStakeRef.current = Math.max(
-                  0.35,
-                  Number((currentStakeRef.current * settings.multiplier).toFixed(2))
-                );
-                setCurrentStake(currentStakeRef.current);
-                martingaleStepRef.current += 1;
-                sequenceTickCountRef.current = 0;
                 addLog(
-                  `LOSS · loss cycle closed at 4/4 ${side.toLowerCase()}-side digits · counter reset to 0/4 · next Martingale step #${martingaleStepRef.current} · stake $${currentStakeRef.current.toFixed(2)}.`,
+                  `LOSS · cycle closed at 4/4 ${side.toLowerCase()}-side digits · counter reset to 0/4 · flat stake $${settings.baseStake.toFixed(2)}.`,
                   'negative'
                 );
               }
               const contractType = settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
               void executeTrade(
                 contractType,
-                currentStakeRef.current,
+                settings.baseStake,
                 settings.barrier,
                 digit,
                 'main',
@@ -516,15 +469,9 @@ export function MwechecheTerminal({
               );
             } else {
               const interruptedCount = lossConfirmationCountRef.current;
-              sequenceTickCountRef.current = 0;
-              if (interruptedCount > 0 || martingaleStepRef.current > 1) {
-                currentStakeRef.current = settings.baseStake;
-                setCurrentStake(settings.baseStake);
-                martingaleStepRef.current = 1;
+              if (interruptedCount > 0) {
                 addLog(
-                  interruptedCount > 0
-                    ? `WIN · loss cycle closed at ${interruptedCount}/4 · digit ${digit} returned to the ${settings.direction === 'OVER' ? 'over' : 'under'} side · counter reset to 0/4 · stake reset to $${settings.baseStake.toFixed(2)}.`
-                    : `WIN · digit ${digit} returned to the ${settings.direction === 'OVER' ? 'over' : 'under'} side · Martingale reset to step #1 and stake $${settings.baseStake.toFixed(2)}.`,
+                  `WIN · loss cycle closed at ${interruptedCount}/4 · digit ${digit} returned to the ${settings.direction === 'OVER' ? 'over' : 'under'} side · counter reset to 0/4 · flat stake $${settings.baseStake.toFixed(2)}.`,
                   'positive'
                 );
               }
@@ -571,7 +518,7 @@ export function MwechecheTerminal({
             armedRef.current = false;
             void executeTrade(
               contractType,
-              mode === 'kingsbviii' ? currentStakeRef.current : settings.baseStake,
+              settings.baseStake,
               settings.barrier,
               digit,
               'main'
@@ -702,7 +649,6 @@ export function MwechecheTerminal({
       setBotEnabled(false);
       streakRef.current = 0;
       armedRef.current = false;
-      sequenceTickCountRef.current = 0;
       lossConfirmationCountRef.current = 0;
       addLog('Bot stopped.');
       return;
@@ -724,7 +670,7 @@ export function MwechecheTerminal({
       );
       return;
     }
-    if (!Number.isFinite(parsedMultiplier) || parsedMultiplier <= 0) {
+    if (mode !== 'kingsbviii' && (!Number.isFinite(parsedMultiplier) || parsedMultiplier <= 0)) {
       setErrorMessage('Enter a valid martingale multiplier greater than zero.');
       return;
     }
@@ -759,11 +705,7 @@ export function MwechecheTerminal({
     setRecoveryStake(parsedStake);
     streakRef.current = 0;
     armedRef.current = false;
-    sequenceTickCountRef.current = 0;
     lossConfirmationCountRef.current = 0;
-    currentStakeRef.current = parsedStake;
-    setCurrentStake(parsedStake);
-    martingaleStepRef.current = 1;
     botEnabledRef.current = true;
     setBotEnabled(true);
     addLog(
@@ -957,7 +899,7 @@ export function MwechecheTerminal({
                 <h3 className="font-semibold text-foreground">Bot controls</h3>
                 <p className="text-xs text-muted-foreground">
                   {mode === 'kingsbviii'
-                    ? 'Over/Under · Direct Martingale'
+                    ? 'Over/Under · 4-digit cycle · Flat Base Stake'
                     : phase === 'main'
                       ? 'Phase 1 · Over/Under entry'
                       : 'Phase 2 · Even/Odd recovery'}
@@ -965,7 +907,7 @@ export function MwechecheTerminal({
                 </p>
               </div>
               <span className="rounded-full bg-background px-2.5 py-1 text-xs font-medium text-primary">
-                {mode === 'kingsbviii' ? 'MARTINGALE' : phase === 'main' ? 'MAIN' : 'RECOVERY'}
+                {mode === 'kingsbviii' ? 'FLAT STAKE' : phase === 'main' ? 'MAIN' : 'RECOVERY'}
               </span>
             </div>
 
@@ -1065,15 +1007,17 @@ export function MwechecheTerminal({
                   onChange={(event) => setBaseStake(event.target.value)}
                 />
               </label>
-              <label className="space-y-1 text-xs text-muted-foreground">
-                Martingale multiplier
-                <input
-                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                  type="number" min="0.01" step="0.01" value={multiplier}
-                  disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => setMultiplier(event.target.value)}
-                />
-              </label>
+              {mode !== 'kingsbviii' && (
+                <label className="space-y-1 text-xs text-muted-foreground">
+                  Martingale multiplier
+                  <input
+                    className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
+                    type="number" min="0.01" step="0.01" value={multiplier}
+                    disabled={botEnabled || tradeInProgress}
+                    onChange={(event) => setMultiplier(event.target.value)}
+                  />
+                </label>
+              )}
               <label className="space-y-1 text-xs text-muted-foreground">
                 Take profit ($)
                 <input
@@ -1096,10 +1040,10 @@ export function MwechecheTerminal({
 
             <div className="mt-3 flex items-center justify-between rounded-lg bg-background px-3 py-2 text-sm">
               <span className="text-muted-foreground">
-                {mode === 'kingsbviii' ? 'Current stake' : 'Next recovery stake'}
+                {mode === 'kingsbviii' ? 'Flat stake' : 'Next recovery stake'}
               </span>
               <span className="font-semibold tabular-nums text-primary">
-                ${(mode === 'kingsbviii' ? currentStake : recoveryStake).toFixed(2)}
+                ${(mode === 'kingsbviii' ? Number(baseStake) : recoveryStake).toFixed(2)}
               </span>
             </div>
             <button
