@@ -339,12 +339,24 @@ export function MwechecheTerminal({
             const nextProfit = profitRef.current + (Number.isFinite(result) ? result : 0);
             profitRef.current = nextProfit;
             setProfit(nextProfit);
+            const closesLossCycleAsWin =
+              mode === 'kingsbviii' &&
+              won &&
+              triggerStep !== 4 &&
+              lossConfirmationCountRef.current > 0;
             addLog(
               mode === 'kingsbviii'
                 ? `${contractLabel} ${won ? 'WIN' : 'LOSS'} · ${triggerStep === undefined ? '' : `trigger #${triggerStep} · `}Martingale step #${martingaleStep} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`
                 : `${contractLabel} ${won ? 'WIN' : 'LOSS'} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`,
               won ? 'positive' : 'negative'
             );
+            if (closesLossCycleAsWin) {
+              const closedProgress = lossConfirmationCountRef.current;
+              addLog(
+                `WIN · loss cycle closed at ${closedProgress}/4 · winning contract · counter reset to 0/4 · stake reset to $${tradeSettings.baseStake.toFixed(2)}.`,
+                'positive'
+              );
+            }
             tradeInProgressRef.current = false;
             setTradeInProgress(false);
 
@@ -456,7 +468,7 @@ export function MwechecheTerminal({
               sequenceTickCountRef.current = 0;
               if (lossConfirmationCountRef.current > 0) {
                 addLog(
-                  `Loss confirmation ${lossConfirmationCountRef.current}/4 → 0 · digit ${digit} ignored.`,
+                  `Loss cycle canceled · ${lossConfirmationCountRef.current}/4 → 0/4 · digit ${digit} ignored.`
                 );
               }
               lossConfirmationCountRef.current = 0;
@@ -469,14 +481,16 @@ export function MwechecheTerminal({
 
           if (sequenceMode && phaseRef.current === 'main') {
             if (onSequenceTriggerSide) {
-              sequenceTickCountRef.current += 1;
               lossConfirmationCountRef.current += 1;
               const side = settings.direction === 'OVER' ? 'Under' : 'Over';
               const confirmationCount = lossConfirmationCountRef.current;
-              addLog(
-                `${side} trigger #${sequenceTickCountRef.current} · digit ${digit} · loss confirmation ${confirmationCount}/4.`,
-                'positive'
-              );
+              sequenceTickCountRef.current = confirmationCount;
+              if (confirmationCount < 4) {
+                addLog(
+                  `Loss cycle open · ${confirmationCount}/4 ${side.toLowerCase()}-side digit${confirmationCount === 1 ? '' : 's'} · digit ${digit}.`,
+                  'neutral'
+                );
+              }
               if (confirmationCount === 4) {
                 lossConfirmationCountRef.current = 0;
                 currentStakeRef.current = Math.max(
@@ -485,8 +499,9 @@ export function MwechecheTerminal({
                 );
                 setCurrentStake(currentStakeRef.current);
                 martingaleStepRef.current += 1;
+                sequenceTickCountRef.current = 0;
                 addLog(
-                  `LOSS confirmed · 4/4 consecutive ${side.toLowerCase()} triggers · next Martingale step #${martingaleStepRef.current} · stake $${currentStakeRef.current.toFixed(2)}.`,
+                  `LOSS · loss cycle closed at 4/4 ${side.toLowerCase()}-side digits · counter reset to 0/4 · next Martingale step #${martingaleStepRef.current} · stake $${currentStakeRef.current.toFixed(2)}.`,
                   'negative'
                 );
               }
@@ -497,7 +512,7 @@ export function MwechecheTerminal({
                 settings.barrier,
                 digit,
                 'main',
-                sequenceTickCountRef.current
+                confirmationCount
               );
             } else {
               const interruptedCount = lossConfirmationCountRef.current;
@@ -507,7 +522,9 @@ export function MwechecheTerminal({
                 setCurrentStake(settings.baseStake);
                 martingaleStepRef.current = 1;
                 addLog(
-                  `WIN · digit ${digit} returned to the ${settings.direction === 'OVER' ? 'over' : 'under'} side before 4/4 ${settings.direction === 'OVER' ? 'under-side' : 'over-side'} ticks · loss confirmation ${interruptedCount}/4 → 0 · stake reset to $${settings.baseStake.toFixed(2)}.`,
+                  interruptedCount > 0
+                    ? `WIN · loss cycle closed at ${interruptedCount}/4 · digit ${digit} returned to the ${settings.direction === 'OVER' ? 'over' : 'under'} side · counter reset to 0/4 · stake reset to $${settings.baseStake.toFixed(2)}.`
+                    : `WIN · digit ${digit} returned to the ${settings.direction === 'OVER' ? 'over' : 'under'} side · Martingale reset to step #1 and stake $${settings.baseStake.toFixed(2)}.`,
                   'positive'
                 );
               }
