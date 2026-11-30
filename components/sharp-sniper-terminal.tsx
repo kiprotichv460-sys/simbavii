@@ -21,9 +21,31 @@ const VOLATILITY_SYMBOLS = [
   '1HZ100V',
 ] as const;
 
+const ONE_SECOND_VOLATILITY_SYMBOLS = [
+  '1HZ10V',
+  '1HZ25V',
+  '1HZ50V',
+  '1HZ75V',
+  '1HZ100V',
+] as const;
+const ONE_SECOND_VOLATILITY_SYMBOL_SET: ReadonlySet<string> = new Set(
+  ONE_SECOND_VOLATILITY_SYMBOLS
+);
+
 const SEQUENCE_PREFIXES = [
   [0],
   [0, 0],
+  [0, 0, 0],
+  [0, 0, 0, 0],
+  [0, 0, 0, 1],
+  [0, 0, 0, 2],
+  [0, 0, 0, 3],
+  [0, 0, 0, 4],
+  [0, 0, 0, 5],
+  [0, 0, 0, 6],
+  [0, 0, 0, 7],
+  [0, 0, 0, 8],
+  [0, 0, 0, 9],
   [0, 1],
   [0, 3],
   [0, 4],
@@ -91,14 +113,44 @@ function percentage(samples: DigitSample[], direction: 'OVER' | 'UNDER'): number
   return (wins / samples.length) * 100;
 }
 
-function advanceSequence(tracker: number[][], digit: number): SequenceProgress {
+function advanceSequence(
+  tracker: number[][],
+  digit: number,
+  isOneSecondVolatility: boolean
+): SequenceProgress {
   const continuations = tracker.map((sequence) => [...sequence, digit]);
   let trigger: SequenceProgress['trigger'] = null;
 
   for (const sequence of continuations) {
     const [first, second, third] = sequence;
-    if (sequence.length === 3 && first === 0 && second === 0 && third === 0) {
+    if (
+      !isOneSecondVolatility &&
+      sequence.length === 3 &&
+      first === 0 &&
+      second === 0 &&
+      third === 0
+    ) {
       trigger = { side: 'OVER', sequence: '0->0->0' };
+    } else if (
+      isOneSecondVolatility &&
+      sequence.length === 4 &&
+      first === 0 &&
+      second === 0 &&
+      third === 0 &&
+      sequence[3] === 0
+    ) {
+      trigger = { side: 'OVER', sequence: '0->0->0->0' };
+    } else if (
+      isOneSecondVolatility &&
+      sequence.length === 5 &&
+      first === 0 &&
+      second === 0 &&
+      third === 0 &&
+      sequence[3] >= 1 &&
+      sequence[3] <= 9 &&
+      sequence[4] === 0
+    ) {
+      trigger = { side: 'OVER', sequence: '0->0->0->[1..9]->0' };
     } else if (
       sequence.length === 3 &&
       first === 0 &&
@@ -138,6 +190,10 @@ function advanceSequence(tracker: number[][], digit: number): SequenceProgress {
   }
 
   return { tracker: Array.from(nextTracker.values()), trigger: null };
+}
+
+function isOneSecondVolatilitySymbol(symbol: VolatilitySymbol): boolean {
+  return ONE_SECOND_VOLATILITY_SYMBOL_SET.has(symbol);
 }
 
 function getErrorMessage(error: unknown): string {
@@ -463,7 +519,8 @@ export function SharpSniperTerminal({
           if (!tradeInProgressRef.current) {
             const progress = advanceSequence(
               sequenceTrackersRef.current.get(symbol) ?? [],
-              digit
+              digit,
+              isOneSecondVolatilitySymbol(symbol)
             );
             sequenceTrackersRef.current.set(symbol, progress.tracker);
             if (progress.trigger) {
@@ -520,7 +577,11 @@ export function SharpSniperTerminal({
         historiesRef.current.set(symbol, samples);
         let tracker: number[][] = [];
         for (const tick of [...ticks].sort((left, right) => left.epoch - right.epoch)) {
-          tracker = advanceSequence(tracker, tick.digit).tracker;
+          tracker = advanceSequence(
+            tracker,
+            tick.digit,
+            isOneSecondVolatilitySymbol(symbol)
+          ).tracker;
         }
         sequenceTrackersRef.current.set(symbol, tracker);
         updateMarketSnapshot(symbol);
@@ -537,7 +598,11 @@ export function SharpSniperTerminal({
         const key = `${sample.epoch}:${sample.quote}`;
         if (historyTickKeys.get(symbol)?.has(key) || seenPending.has(key)) continue;
         seenPending.add(key);
-        const progress = advanceSequence(tracker, sample.digit);
+        const progress = advanceSequence(
+          tracker,
+          sample.digit,
+          isOneSecondVolatilitySymbol(symbol)
+        );
         tracker = progress.tracker;
         if (progress.trigger) candidateRef.current.push({ symbol, ...progress.trigger });
       }
@@ -606,7 +671,8 @@ export function SharpSniperTerminal({
             </span>
           </div>
           <p className="text-sm text-muted-foreground">
-            One automatic trade per run · 00 / 10 / 010 → OVER 1 · 89 / 9[0–7]9 → UNDER 8
+            One automatic trade per run · 1-second OVER 1: 0000 / 000[1–9]0 · Other OVER 1:
+            000 / 0[3–9]0 / 100 / 010 · UNDER 8: 89 / 9[0–7]9
           </p>
         </CardHeader>
         <CardContent className="space-y-5">
