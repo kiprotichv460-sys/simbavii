@@ -46,6 +46,15 @@ const SEQUENCE_PREFIXES = [
   [0, 0, 0, 7],
   [0, 0, 0, 8],
   [0, 0, 0, 9],
+  [0, 0, 0, 0, 1],
+  [0, 0, 0, 0, 2],
+  [0, 0, 0, 0, 3],
+  [0, 0, 0, 0, 4],
+  [0, 0, 0, 0, 5],
+  [0, 0, 0, 0, 6],
+  [0, 0, 0, 0, 7],
+  [0, 0, 0, 0, 8],
+  [0, 0, 0, 0, 9],
   [0, 1],
   [0, 3],
   [0, 4],
@@ -69,7 +78,7 @@ const SEQUENCE_PREFIXES = [
 ];
 
 type VolatilitySymbol = (typeof VOLATILITY_SYMBOLS)[number];
-type BotStatus = 'STOPPED' | 'SCANNING' | 'TRADING';
+type BotStatus = 'STOPPED' | 'SCANNING' | 'TRADING' | 'COOLDOWN';
 
 interface MarketSnapshot {
   symbol: VolatilitySymbol;
@@ -133,24 +142,16 @@ function advanceSequence(
       trigger = { side: 'OVER', sequence: '0->0->0' };
     } else if (
       isOneSecondVolatility &&
-      sequence.length === 4 &&
+      sequence.length === 6 &&
       first === 0 &&
       second === 0 &&
       third === 0 &&
-      sequence[3] === 0
+      sequence[3] === 0 &&
+      sequence[4] >= 1 &&
+      sequence[4] <= 9 &&
+      sequence[5] === 0
     ) {
-      trigger = { side: 'OVER', sequence: '0->0->0->0' };
-    } else if (
-      isOneSecondVolatility &&
-      sequence.length === 5 &&
-      first === 0 &&
-      second === 0 &&
-      third === 0 &&
-      sequence[3] >= 1 &&
-      sequence[3] <= 9 &&
-      sequence[4] === 0
-    ) {
-      trigger = { side: 'OVER', sequence: '0->0->0->[1..9]->0' };
+      trigger = { side: 'OVER', sequence: '0->0->0->0->[1..9]->0' };
     } else if (
       sequence.length === 3 &&
       first === 0 &&
@@ -225,6 +226,9 @@ export function SharpSniperTerminal({
   const subscriptionsRef = useRef<Array<() => Promise<void>>>([]);
   const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
   const selectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const manualStopRef = useRef(false);
+  const startScanningRef = useRef<() => Promise<void>>(async () => {});
   const logIdRef = useRef(0);
 
   const getMarketPip = useCallback(
@@ -269,12 +273,17 @@ export function SharpSniperTerminal({
   }, []);
 
   const stopScanning = useCallback(() => {
+    manualStopRef.current = true;
     botEnabledRef.current = false;
     readyRef.current = false;
     candidateRef.current = [];
     if (selectionTimerRef.current) {
       clearTimeout(selectionTimerRef.current);
       selectionTimerRef.current = null;
+    }
+    if (cooldownTimerRef.current) {
+      clearTimeout(cooldownTimerRef.current);
+      cooldownTimerRef.current = null;
     }
     unsubscribeTicks();
     setStatus('STOPPED');
@@ -342,12 +351,16 @@ export function SharpSniperTerminal({
             tradeInProgressRef.current = false;
             readyRef.current = false;
             unsubscribeTicks();
-            setStatus('STOPPED');
+            setStatus('COOLDOWN');
             setActiveTrade(null);
             addLog(
               `${won ? 'WIN' : 'LOSS'} · ${candidate.symbol} · ${score.toFixed(1)}% · ${candidate.sequence} · ${contractLabel} · STOP 🛑 · 1/1`,
               won
             );
+            cooldownTimerRef.current = setTimeout(() => {
+              cooldownTimerRef.current = null;
+              if (!manualStopRef.current) void startScanningRef.current();
+            }, 4000);
             if (unsubscribeContract) {
               void unsubscribeContract().catch((error: unknown) => {
                 setErrorMessage(`Contract stream close failed: ${getErrorMessage(error)}`);
@@ -429,6 +442,7 @@ export function SharpSniperTerminal({
     }
 
     botEnabledRef.current = true;
+    manualStopRef.current = false;
     setupInProgressRef.current = true;
     setIsInitializing(true);
     readyRef.current = false;
@@ -641,10 +655,13 @@ export function SharpSniperTerminal({
     symbols,
   ]);
 
+  startScanningRef.current = startScanning;
+
   useEffect(
     () => () => {
       botEnabledRef.current = false;
       if (selectionTimerRef.current) clearTimeout(selectionTimerRef.current);
+      if (cooldownTimerRef.current) clearTimeout(cooldownTimerRef.current);
       unsubscribeTicks();
       const unsubscribe = settlementUnsubscribeRef.current;
       if (unsubscribe) void unsubscribe();
@@ -667,12 +684,13 @@ export function SharpSniperTerminal({
                     : 'bg-muted text-muted-foreground'
               }`}
             >
-              {status === 'STOPPED' ? 'STOP 🛑' : status}
+              {status === 'STOPPED' || status === 'COOLDOWN' ? 'STOP 🛑' : status}
             </span>
           </div>
           <p className="text-sm text-muted-foreground">
-            One automatic trade per run · 1-second OVER 1: 0000 / 000[1–9]0 · Other OVER 1:
-            000 / 0[3–9]0 / 100 / 010 · UNDER 8: 89 / 9[0–7]9
+            One flat-stake trade at a time · Auto-restarts 4 seconds after settlement · 1-second
+            OVER 1: 0000[1–9]0 · Other OVER 1: 000 / 0[3–9]0 / 100 / 010 · UNDER 8: 89 /
+            9[0–7]9
           </p>
         </CardHeader>
         <CardContent className="space-y-5">
@@ -703,7 +721,11 @@ export function SharpSniperTerminal({
                 onClick={stopScanning}
                 disabled={status === 'TRADING' || isInitializing}
               >
-                {isInitializing ? 'Connecting feeds…' : 'STOP 🛑'}
+                {isInitializing
+                  ? 'Connecting feeds…'
+                  : status === 'COOLDOWN'
+                    ? 'Cancel restart'
+                    : 'STOP 🛑'}
               </Button>
             )}
             {activeTrade && (
