@@ -21,6 +21,7 @@ import { TradeTypeChips } from '@/components/custom/trade-type-chips';
 import { SymbolSelector } from '@/components/custom/symbol-selector';
 import { ThemeToggle } from '@/components/custom/theme-toggle';
 import { MwechecheTerminal } from '@/components/mwecheche-terminal';
+import { SharpSniperTerminal } from '@/components/sharp-sniper-terminal';
 import type {
   AuthState,
   DerivAccount,
@@ -198,7 +199,9 @@ export function DigitsView({
   const { localize, locale } = useAppTranslations();
   const digitTradeTypeOptions = getDigitTradeTypeOptions(localize);
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
-  const [activeTab, setActiveTab] = useState<'trading' | 'mwecheche' | 'kingsbviii'>('trading');
+  const [activeTab, setActiveTab] = useState<
+    'trading' | 'mwecheche' | 'kingsbviii' | 'sharp-sniper'
+  >('trading');
   const [mwechecheSymbolLocked, setMwechecheSymbolLocked] = useState(false);
   const [kingsbviiiSymbolLocked, setKingsbviiiSymbolLocked] = useState(false);
   const handleSymbolChange = useCallback(
@@ -401,6 +404,18 @@ export function DigitsView({
             >
               kingsbviii
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('sharp-sniper')}
+              aria-current={activeTab === 'sharp-sniper' ? 'page' : undefined}
+              className={`rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+                activeTab === 'sharp-sniper'
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Sharp Sniper
+            </button>
           </nav>
           {activeTab === 'trading' && (
             <div className="mx-auto w-full max-w-7xl px-1 pb-3 pt-2">
@@ -436,6 +451,11 @@ export function DigitsView({
             symbolLockedByOtherMode={mwechecheSymbolLocked}
             isActive={activeTab === 'kingsbviii'}
           />
+        </div>
+      )}
+      {!editMode && (
+        <div className={activeTab === 'sharp-sniper' ? 'block' : 'hidden'}>
+          <SharpSniperTerminal symbols={symbols} />
         </div>
       )}
 

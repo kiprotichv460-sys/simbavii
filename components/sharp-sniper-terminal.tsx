@@ -1,0 +1,588 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ActiveSymbol, BuyResponse, ProposalResponse } from '@deriv/core';
+import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
+
+const VOLATILITY_SYMBOLS = [
+  'R_10',
+  'R_25',
+  'R_50',
+  'R_75',
+  'R_100',
+  '1HZ10V',
+  '1HZ25V',
+  '1HZ50V',
+  '1HZ75V',
+  '1HZ100V',
+] as const;
+
+type VolatilitySymbol = (typeof VOLATILITY_SYMBOLS)[number];
+type BotStatus = 'STOPPED' | 'SCANNING' | 'TRADING';
+
+interface MarketSnapshot {
+  symbol: VolatilitySymbol;
+  digit: number | null;
+  overPercent: number;
+  underPercent: number;
+  samples: number;
+}
+
+interface TriggerCandidate {
+  symbol: VolatilitySymbol;
+  digit: 0 | 9;
+}
+
+interface DigitSample {
+  epoch: number;
+  quote: number;
+  digit: number;
+}
+
+interface TradeLogEntry {
+  id: number;
+  text: string;
+  time: string;
+  won: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function percentage(samples: DigitSample[], direction: 'OVER' | 'UNDER'): number {
+  if (samples.length === 0) return 0;
+  const wins = samples.filter(({ digit }) => direction === 'OVER' ? digit > 1 : digit < 8).length;
+  return (wins / samples.length) * 100;
+}
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : 'Unexpected trading error.';
+}
+
+export function SharpSniperTerminal({
+  symbols,
+}: {
+  symbols: ActiveSymbol[];
+}) {
+  const { ws, isConnected, auth } = useDerivWSContext();
+  const [baseStake, setBaseStake] = useState('1');
+  const [status, setStatus] = useState<BotStatus>('STOPPED');
+  const [markets, setMarkets] = useState<MarketSnapshot[]>([]);
+  const [tradeLog, setTradeLog] = useState<TradeLogEntry[]>([]);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [activeTrade, setActiveTrade] = useState<string | null>(null);
+  const [isInitializing, setIsInitializing] = useState(false);
+
+  const botEnabledRef = useRef(false);
+  const tradeInProgressRef = useRef(false);
+  const setupInProgressRef = useRef(false);
+  const readyRef = useRef(false);
+  const historiesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
+  const candidateRef = useRef<TriggerCandidate[]>([]);
+  const subscriptionsRef = useRef<Array<() => Promise<void>>>([]);
+  const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
+  const selectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const logIdRef = useRef(0);
+
+  const getMarketPip = useCallback(
+    (symbol: VolatilitySymbol) =>
+      pipSizeFromPip(
+        symbols.find((item) => item.underlying_symbol === symbol)?.pip_size ?? 0.01
+      ),
+    [symbols]
+  );
+
+  const updateMarketSnapshot = useCallback((symbol: VolatilitySymbol, digit?: number) => {
+    const history = historiesRef.current.get(symbol) ?? [];
+    setMarkets((current) =>
+      current.map((market) =>
+        market.symbol === symbol
+          ? {
+              ...market,
+              ...(digit === undefined ? {} : { digit }),
+              overPercent: percentage(history, 'OVER'),
+              underPercent: percentage(history, 'UNDER'),
+              samples: history.length,
+            }
+          : market
+      )
+    );
+  }, []);
+
+  const addLog = useCallback((text: string, won: boolean) => {
+    setTradeLog((current) => [
+      { id: ++logIdRef.current, text, time: new Date().toLocaleTimeString(), won },
+      ...current,
+    ].slice(0, 20));
+  }, []);
+
+  const unsubscribeTicks = useCallback(() => {
+    const subscriptions = subscriptionsRef.current.splice(0);
+    for (const unsubscribe of subscriptions) {
+      void unsubscribe().catch((error: unknown) => {
+        setErrorMessage(`Tick stream close failed: ${getErrorMessage(error)}`);
+      });
+    }
+  }, []);
+
+  const stopScanning = useCallback(() => {
+    botEnabledRef.current = false;
+    readyRef.current = false;
+    candidateRef.current = [];
+    if (selectionTimerRef.current) {
+      clearTimeout(selectionTimerRef.current);
+      selectionTimerRef.current = null;
+    }
+    unsubscribeTicks();
+    setStatus('STOPPED');
+  }, [unsubscribeTicks]);
+
+  const executeTrade = useCallback(
+    async (candidate: TriggerCandidate, score: number, stake: number) => {
+      if (!ws || !auth.activeAccount || tradeInProgressRef.current || !botEnabledRef.current) {
+        return;
+      }
+
+      tradeInProgressRef.current = true;
+      readyRef.current = false;
+      const contractType = candidate.digit === 0 ? 'DIGITOVER' : 'DIGITUNDER';
+      const contractLabel = candidate.digit === 0 ? 'OVER 1' : 'UNDER 8';
+      setActiveTrade(
+        `${candidate.symbol} · digit ${candidate.digit} · ${contractLabel} · ${score.toFixed(1)}%`
+      );
+      setStatus('TRADING');
+      setErrorMessage(null);
+
+      let buyAccepted = false;
+      try {
+        const proposalResponse = await ws.send<ProposalResponse>({
+          proposal: 1,
+          amount: stake,
+          basis: 'stake',
+          contract_type: contractType,
+          currency: auth.activeAccount.currency,
+          duration: 1,
+          duration_unit: 't',
+          underlying_symbol: candidate.symbol,
+          barrier: candidate.digit === 0 ? '1' : '8',
+        });
+        const proposal = proposalResponse.proposal;
+        if (!proposal?.id || !Number.isFinite(proposal.ask_price)) {
+          throw new Error('Deriv did not return a valid proposal for the purchase.');
+        }
+
+        const buyResponse = await ws.send<BuyResponse>({
+          buy: proposal.id,
+          price: String(proposal.ask_price),
+        });
+        const contractId = buyResponse.buy?.contract_id;
+        if (!contractId) throw new Error('Deriv did not return a contract ID for the purchase.');
+        buyAccepted = true;
+
+        let settled = false;
+        let unsubscribeContract: (() => Promise<void>) | null = null;
+        const subscription = await ws.subscribe(
+          { proposal_open_contract: 1, contract_id: contractId },
+          (data) => {
+            if (settled || !isRecord(data.proposal_open_contract)) return;
+            const contract = data.proposal_open_contract;
+            const closed =
+              contract.is_sold === 1 ||
+              contract.is_expired === 1 ||
+              (typeof contract.status === 'string' && contract.status !== 'open');
+            if (!closed) return;
+
+            settled = true;
+            const profit = Number(contract.profit ?? 0);
+            const won = contract.status === 'won' || profit > 0;
+            botEnabledRef.current = false;
+            tradeInProgressRef.current = false;
+            readyRef.current = false;
+            unsubscribeTicks();
+            setStatus('STOPPED');
+            setActiveTrade(null);
+            addLog(
+              `${won ? 'WIN' : 'LOSS'} · ${candidate.symbol} · ${score.toFixed(1)}% · digit ${candidate.digit} · ${contractLabel} · STOP 🛑 · 1/1`,
+              won
+            );
+            if (unsubscribeContract) {
+              void unsubscribeContract().catch((error: unknown) => {
+                setErrorMessage(`Contract stream close failed: ${getErrorMessage(error)}`);
+              });
+              settlementUnsubscribeRef.current = null;
+            }
+          }
+        );
+        unsubscribeContract = subscription.unsubscribe;
+        settlementUnsubscribeRef.current = subscription.unsubscribe;
+        if (settled) {
+          await subscription.unsubscribe();
+          settlementUnsubscribeRef.current = null;
+        }
+      } catch (error) {
+        setErrorMessage(getErrorMessage(error));
+        if (!buyAccepted) {
+          tradeInProgressRef.current = false;
+          setActiveTrade(null);
+          if (botEnabledRef.current) {
+            setStatus('SCANNING');
+            readyRef.current = true;
+          }
+        } else {
+          setErrorMessage(
+            `Contract was purchased but settlement monitoring failed: ${getErrorMessage(error)}`
+          );
+        }
+      }
+    },
+    [addLog, auth.activeAccount, unsubscribeTicks, ws]
+  );
+
+  const flushCandidates = useCallback(
+    (stake: number) => {
+      if (
+        !readyRef.current ||
+        !botEnabledRef.current ||
+        tradeInProgressRef.current ||
+        candidateRef.current.length === 0
+      ) {
+        return;
+      }
+      const candidates = candidateRef.current.splice(0);
+      const scored = candidates.map((candidate, order) => ({
+        candidate,
+        order,
+        score: percentage(
+          historiesRef.current.get(candidate.symbol) ?? [],
+          candidate.digit === 0 ? 'OVER' : 'UNDER'
+        ),
+      }));
+      scored.sort((left, right) => right.score - left.score || left.order - right.order);
+      const selected = scored[0];
+      if (selected) void executeTrade(selected.candidate, selected.score, stake);
+    },
+    [executeTrade]
+  );
+
+  const startScanning = useCallback(async () => {
+    if (!ws || !isConnected || !auth.wsUrl || !auth.activeAccount) {
+      setErrorMessage('Connect and log in to your Deriv account before starting Sharp Sniper.');
+      return;
+    }
+    const stake = Number(baseStake);
+    if (!Number.isFinite(stake) || stake < 0.35) {
+      setErrorMessage('Base Stake must be at least 0.35.');
+      return;
+    }
+    if (botEnabledRef.current || tradeInProgressRef.current || setupInProgressRef.current) return;
+
+    const availableMarkets = VOLATILITY_SYMBOLS.filter((symbol) => {
+      const market = symbols.find((item) => item.underlying_symbol === symbol);
+      return market && market.exchange_is_open !== 0 && market.is_trading_suspended !== 1;
+    });
+    if (availableMarkets.length === 0) {
+      setErrorMessage('No available Volatility indices were found.');
+      return;
+    }
+
+    botEnabledRef.current = true;
+    setupInProgressRef.current = true;
+    setIsInitializing(true);
+    readyRef.current = false;
+    historiesRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
+    candidateRef.current = [];
+    setMarkets(
+      availableMarkets.map((symbol) => ({
+        symbol,
+        digit: null,
+        overPercent: 0,
+        underPercent: 0,
+        samples: 0,
+      }))
+    );
+    setStatus('SCANNING');
+    setErrorMessage(null);
+    setActiveTrade(null);
+
+    const historyPromise = Promise.allSettled(
+      availableMarkets.map(async (symbol) => {
+        const response = await ws.send<{
+          history?: { prices?: number[]; times?: number[] };
+        }>({
+          ticks_history: symbol,
+          count: 100,
+          end: 'latest',
+          style: 'ticks',
+        });
+        const history = response.history;
+        if (!history || !Array.isArray(history.prices) || !Array.isArray(history.times)) {
+          throw new Error(`Deriv returned invalid tick history for ${symbol}.`);
+        }
+        const pipSize = getMarketPip(symbol);
+        return {
+          symbol,
+          ticks: history.prices
+            .map((price, index) => ({
+              epoch: history.times?.[index],
+              price,
+            }))
+            .filter(
+              (tick): tick is { epoch: number; price: number } =>
+                typeof tick.epoch === 'number' && Number.isFinite(tick.price)
+            )
+            .map(({ epoch, price }) => ({
+              epoch,
+              quote: price,
+              digit: getLastDigit(price, pipSize),
+            }))
+            .slice(-100),
+        };
+      })
+    );
+
+    const subscriptionResults = await Promise.allSettled(
+      availableMarkets.map(async (symbol) => {
+        const pipSize = getMarketPip(symbol);
+        return ws.subscribe({ ticks: symbol }, (data) => {
+          if (!botEnabledRef.current || data.msg_type !== 'tick' || !isRecord(data.tick)) return;
+          const tick = data.tick;
+          if (
+            typeof tick.quote !== 'number' ||
+            typeof tick.symbol !== 'string' ||
+            typeof tick.epoch !== 'number' ||
+            tick.symbol !== symbol
+          ) {
+            return;
+          }
+          const tickPipSize =
+            typeof tick.pip_size === 'number' ? pipSizeFromPip(tick.pip_size) : pipSize;
+          const digit = getLastDigit(tick.quote, tickPipSize);
+          const history = historiesRef.current.get(symbol) ?? [];
+          history.push({ epoch: tick.epoch, quote: tick.quote, digit });
+          if (history.length > 100) history.shift();
+          historiesRef.current.set(symbol, history);
+          updateMarketSnapshot(symbol, digit);
+
+          if (
+            !tradeInProgressRef.current &&
+            (digit === 0 || digit === 9)
+          ) {
+            candidateRef.current.push({ symbol, digit });
+            if (readyRef.current && !selectionTimerRef.current) {
+              selectionTimerRef.current = setTimeout(() => {
+                selectionTimerRef.current = null;
+                flushCandidates(stake);
+              }, 75);
+            }
+          }
+        });
+      })
+    );
+
+    for (const result of subscriptionResults) {
+      if (result.status === 'fulfilled') {
+        subscriptionsRef.current.push(result.value.unsubscribe);
+      }
+    }
+    if (!botEnabledRef.current) {
+      unsubscribeTicks();
+      setupInProgressRef.current = false;
+      setIsInitializing(false);
+      return;
+    }
+    if (subscriptionsRef.current.length === 0) {
+      botEnabledRef.current = false;
+      setStatus('STOPPED');
+      setErrorMessage('Could not subscribe to any Volatility tick streams.');
+      setupInProgressRef.current = false;
+      setIsInitializing(false);
+      return;
+    }
+
+    const historyResults = await historyPromise;
+    for (const result of historyResults) {
+      if (result.status === 'fulfilled') {
+        const { symbol, ticks } = result.value;
+        const liveTicks = historiesRef.current.get(symbol) ?? [];
+        const merged = new Map<string, DigitSample>();
+        for (const tick of [...ticks, ...liveTicks]) {
+          merged.set(`${tick.epoch}:${tick.quote}`, tick);
+        }
+        historiesRef.current.set(
+          symbol,
+          Array.from(merged.values()).sort((left, right) => left.epoch - right.epoch).slice(-100)
+        );
+        updateMarketSnapshot(symbol);
+      }
+    }
+
+    if (!botEnabledRef.current) {
+      unsubscribeTicks();
+      setupInProgressRef.current = false;
+      setIsInitializing(false);
+      return;
+    }
+    setupInProgressRef.current = false;
+    setIsInitializing(false);
+    readyRef.current = true;
+    if (candidateRef.current.length > 0) {
+      selectionTimerRef.current = setTimeout(() => {
+        selectionTimerRef.current = null;
+        flushCandidates(stake);
+      }, 75);
+    }
+    if (historyResults.some((result) => result.status === 'rejected')) {
+      setErrorMessage('Some markets have no recent history yet; their scores use live ticks until warmed up.');
+    }
+  }, [
+    auth.activeAccount,
+    auth.wsUrl,
+    baseStake,
+    flushCandidates,
+    getMarketPip,
+    isConnected,
+    unsubscribeTicks,
+    updateMarketSnapshot,
+    ws,
+    symbols,
+  ]);
+
+  useEffect(
+    () => () => {
+      botEnabledRef.current = false;
+      if (selectionTimerRef.current) clearTimeout(selectionTimerRef.current);
+      unsubscribeTicks();
+      const unsubscribe = settlementUnsubscribeRef.current;
+      if (unsubscribe) void unsubscribe();
+    },
+    [unsubscribeTicks]
+  );
+
+  return (
+    <div className="mx-auto w-full max-w-5xl px-4 py-4 pb-24">
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle>Sharp Sniper</CardTitle>
+            <span
+              className={`rounded-full px-3 py-1 text-xs font-bold ${
+                status === 'SCANNING'
+                  ? 'bg-primary/15 text-primary'
+                  : status === 'TRADING'
+                    ? 'bg-amber-500/15 text-amber-600'
+                    : 'bg-muted text-muted-foreground'
+              }`}
+            >
+              {status === 'STOPPED' ? 'STOP 🛑' : status}
+            </span>
+          </div>
+          <p className="text-sm text-muted-foreground">
+            One automatic trade per run · digit 0 → OVER 1 · digit 9 → UNDER 8
+          </p>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="w-40 space-y-1 text-xs text-muted-foreground">
+              Base Stake ({auth.activeAccount?.currency ?? 'USD'})
+              <Input
+                type="number"
+                min="0.35"
+                step="0.01"
+                value={baseStake}
+                onChange={(event) => setBaseStake(event.target.value)}
+                disabled={status !== 'STOPPED' || tradeInProgressRef.current}
+              />
+            </label>
+            {status === 'STOPPED' ? (
+              <Button
+                type="button"
+                onClick={() => void startScanning()}
+                disabled={!isConnected || !auth.wsUrl}
+              >
+                Start Sharp Sniper
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="destructive"
+                onClick={stopScanning}
+                disabled={status === 'TRADING' || isInitializing}
+              >
+                {isInitializing ? 'Connecting feeds…' : 'STOP 🛑'}
+              </Button>
+            )}
+            {activeTrade && (
+              <span className="pb-2 text-sm font-medium text-foreground">
+                Open trade: {activeTrade}
+              </span>
+            )}
+          </div>
+
+          {errorMessage && (
+            <p role="alert" className="text-sm text-destructive">
+              {errorMessage}
+            </p>
+          )}
+
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[560px] text-left text-sm">
+              <thead className="border-b text-xs text-muted-foreground">
+                <tr>
+                  <th className="py-2">Volatility market</th>
+                  <th className="py-2">Last digit</th>
+                  <th className="py-2">OVER 1</th>
+                  <th className="py-2">UNDER 8</th>
+                  <th className="py-2">Ticks</th>
+                </tr>
+              </thead>
+              <tbody>
+                {markets.map((market) => (
+                  <tr key={market.symbol} className="border-b last:border-0">
+                    <td className="py-2 font-medium">{market.symbol}</td>
+                    <td className="py-2">{market.digit ?? '—'}</td>
+                    <td className="py-2">{market.overPercent.toFixed(1)}%</td>
+                    <td className="py-2">{market.underPercent.toFixed(1)}%</td>
+                    <td className="py-2">{market.samples}/100</td>
+                  </tr>
+                ))}
+                {markets.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-5 text-center text-muted-foreground">
+                      Start the bot to monitor available Volatility indices.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="space-y-2 border-t pt-4">
+            <h3 className="font-semibold">Trade log</h3>
+            {tradeLog.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No completed Sharp Sniper trades.</p>
+            ) : (
+              <ul className="space-y-2">
+                {tradeLog.map((entry) => (
+                  <li
+                    key={entry.id}
+                    className={`flex flex-wrap justify-between gap-x-4 text-sm ${
+                      entry.won ? 'text-emerald-600' : 'text-destructive'
+                    }`}
+                  >
+                    <span>{entry.text}</span>
+                    <time className="text-muted-foreground">{entry.time}</time>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
