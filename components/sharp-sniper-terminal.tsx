@@ -66,7 +66,10 @@ const SEQUENCE_PREFIXES = [
   [1],
   [1, 0],
   [8],
+  [8, 8],
+  [8, 9],
   [9],
+  [9, 9],
   [9, 0],
   [9, 1],
   [9, 2],
@@ -164,9 +167,39 @@ function advanceSequence(
       trigger = { side: 'OVER', sequence: '1->0->0' };
     } else if (sequence.length === 3 && first === 0 && second === 1 && third === 0) {
       trigger = { side: 'OVER', sequence: '0->1->0' };
-    } else if (sequence.length === 2 && first === 8 && second === 9) {
+    } else if (
+      sequence.length === 3 &&
+      first === 8 &&
+      second === 9 &&
+      (third === 9 || third === 8)
+    ) {
+      trigger = {
+        side: 'UNDER',
+        sequence: third === 9 ? '8->9->9' : '8->9->8',
+      };
+    } else if (
+      sequence.length === 3 &&
+      first === 9 &&
+      second === 9 &&
+      third === 8
+    ) {
+      trigger = { side: 'UNDER', sequence: '9->9->8' };
+    } else if (
+      sequence.length === 3 &&
+      first === 8 &&
+      second === 8 &&
+      third === 9
+    ) {
+      trigger = { side: 'UNDER', sequence: '8->8->9' };
+    } else if (
+      !isOneSecondVolatility &&
+      sequence.length === 3 &&
+      first === 8 &&
+      second === 9
+    ) {
       trigger = { side: 'UNDER', sequence: '8->9' };
     } else if (
+      !isOneSecondVolatility &&
       sequence.length === 3 &&
       first === 9 &&
       second >= 0 &&
@@ -208,6 +241,11 @@ export function SharpSniperTerminal({
 }) {
   const { ws, isConnected, auth } = useDerivWSContext();
   const [baseStake, setBaseStake] = useState('1');
+  const [takeProfit, setTakeProfit] = useState('10');
+  const [stopLoss, setStopLoss] = useState('10');
+  const [takeProfitEnabled, setTakeProfitEnabled] = useState(true);
+  const [stopLossEnabled, setStopLossEnabled] = useState(true);
+  const [cycleProfit, setCycleProfit] = useState(0);
   const [status, setStatus] = useState<BotStatus>('STOPPED');
   const [markets, setMarkets] = useState<MarketSnapshot[]>([]);
   const [tradeLog, setTradeLog] = useState<TradeLogEntry[]>([]);
@@ -228,6 +266,8 @@ export function SharpSniperTerminal({
   const selectionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const manualStopRef = useRef(false);
+  const cycleActiveRef = useRef(false);
+  const cycleProfitRef = useRef(0);
   const startScanningRef = useRef<() => Promise<void>>(async () => {});
   const logIdRef = useRef(0);
 
@@ -275,8 +315,10 @@ export function SharpSniperTerminal({
   const stopScanning = useCallback(() => {
     manualStopRef.current = true;
     botEnabledRef.current = false;
+    cycleActiveRef.current = false;
     readyRef.current = false;
     candidateRef.current = [];
+    sequenceTrackersRef.current.clear();
     if (selectionTimerRef.current) {
       clearTimeout(selectionTimerRef.current);
       selectionTimerRef.current = null;
@@ -345,22 +387,60 @@ export function SharpSniperTerminal({
             if (!closed) return;
 
             settled = true;
-            const profit = Number(contract.profit ?? 0);
+            const profitValue = contract.profit;
+            const profit =
+              (typeof profitValue === 'number' ||
+                (typeof profitValue === 'string' && profitValue.trim() !== ''))
+                ? Number(profitValue)
+                : Number.NaN;
             const won = contract.status === 'won' || profit > 0;
+            const hasValidProfit = Number.isFinite(profit);
+            if (!hasValidProfit) {
+              setErrorMessage('Deriv settlement did not include a valid profit/loss amount.');
+            }
+            const settledProfit = hasValidProfit ? profit : 0;
+            const nextCycleProfit = cycleProfitRef.current + settledProfit;
+            cycleProfitRef.current = nextCycleProfit;
+            setCycleProfit(nextCycleProfit);
+            const takeProfitAmount = Number(takeProfit);
+            const stopLossAmount = Number(stopLoss);
+            const profitTargetReached =
+              takeProfitEnabled &&
+              Number.isFinite(takeProfitAmount) &&
+              takeProfitAmount > 0 &&
+              nextCycleProfit >= takeProfitAmount;
+            const lossLimitReached =
+              stopLossEnabled &&
+              Number.isFinite(stopLossAmount) &&
+              stopLossAmount > 0 &&
+              nextCycleProfit <= -stopLossAmount;
+            const limitMessage = !hasValidProfit
+              ? 'P/L UNAVAILABLE / STOP 🛑'
+              : profitTargetReached
+                ? 'TP REACHED / STOP 🛑'
+                : lossLimitReached
+                  ? 'SL HIT / STOP 🛑'
+                  : null;
             botEnabledRef.current = false;
             tradeInProgressRef.current = false;
             readyRef.current = false;
+            sequenceTrackersRef.current.clear();
+            candidateRef.current = [];
             unsubscribeTicks();
-            setStatus('COOLDOWN');
+            setStatus(limitMessage ? 'STOPPED' : 'COOLDOWN');
             setActiveTrade(null);
             addLog(
-              `${won ? 'WIN' : 'LOSS'} · ${candidate.symbol} · ${score.toFixed(1)}% · ${candidate.sequence} · ${contractLabel} · STOP 🛑 · 1/1`,
+              `${won ? 'WIN' : 'LOSS'} · ${candidate.symbol} · ${score.toFixed(1)}% · ${candidate.sequence} · ${contractLabel} · P/L ${hasValidProfit ? `${profit >= 0 ? '+' : ''}${profit.toFixed(2)} ${auth.activeAccount?.currency ?? ''}` : 'unavailable'} · ${limitMessage ?? 'STOP 🛑'} · 1/1`,
               won
             );
-            cooldownTimerRef.current = setTimeout(() => {
-              cooldownTimerRef.current = null;
-              if (!manualStopRef.current) void startScanningRef.current();
-            }, 4000);
+            if (limitMessage) {
+              cycleActiveRef.current = false;
+            } else {
+              cooldownTimerRef.current = setTimeout(() => {
+                cooldownTimerRef.current = null;
+                if (!manualStopRef.current) void startScanningRef.current();
+              }, 4000);
+            }
             if (unsubscribeContract) {
               void unsubscribeContract().catch((error: unknown) => {
                 setErrorMessage(`Contract stream close failed: ${getErrorMessage(error)}`);
@@ -391,7 +471,16 @@ export function SharpSniperTerminal({
         }
       }
     },
-    [addLog, auth.activeAccount, unsubscribeTicks, ws]
+    [
+      addLog,
+      auth.activeAccount,
+      stopLoss,
+      stopLossEnabled,
+      takeProfit,
+      takeProfitEnabled,
+      unsubscribeTicks,
+      ws,
+    ]
   );
 
   const flushCandidates = useCallback(
@@ -415,7 +504,10 @@ export function SharpSniperTerminal({
       }));
       scored.sort((left, right) => right.score - left.score || left.order - right.order);
       const selected = scored[0];
-      if (selected) void executeTrade(selected.candidate, selected.score, stake);
+      if (selected) {
+        sequenceTrackersRef.current.clear();
+        void executeTrade(selected.candidate, selected.score, stake);
+      }
     },
     [executeTrade]
   );
@@ -430,6 +522,19 @@ export function SharpSniperTerminal({
       setErrorMessage('Base Stake must be at least 0.35.');
       return;
     }
+    const takeProfitAmount = Number(takeProfit);
+    if (
+      takeProfitEnabled &&
+      (!Number.isFinite(takeProfitAmount) || takeProfitAmount <= 0)
+    ) {
+      setErrorMessage('Take Profit must be greater than 0 when enabled.');
+      return;
+    }
+    const stopLossAmount = Number(stopLoss);
+    if (stopLossEnabled && (!Number.isFinite(stopLossAmount) || stopLossAmount <= 0)) {
+      setErrorMessage('Stop Loss must be greater than 0 when enabled.');
+      return;
+    }
     if (botEnabledRef.current || tradeInProgressRef.current || setupInProgressRef.current) return;
 
     const availableMarkets = VOLATILITY_SYMBOLS.filter((symbol) => {
@@ -442,6 +547,11 @@ export function SharpSniperTerminal({
     }
 
     botEnabledRef.current = true;
+    if (!cycleActiveRef.current) {
+      cycleProfitRef.current = 0;
+      setCycleProfit(0);
+      cycleActiveRef.current = true;
+    }
     manualStopRef.current = false;
     setupInProgressRef.current = true;
     setIsInitializing(true);
@@ -646,6 +756,10 @@ export function SharpSniperTerminal({
     auth.activeAccount,
     auth.wsUrl,
     baseStake,
+    stopLoss,
+    stopLossEnabled,
+    takeProfit,
+    takeProfitEnabled,
     flushCandidates,
     getMarketPip,
     isConnected,
@@ -689,8 +803,8 @@ export function SharpSniperTerminal({
           </div>
           <p className="text-sm text-muted-foreground">
             One flat-stake trade at a time · Auto-restarts 4 seconds after settlement · 1-second
-            OVER 1: 0000[1–9]0 · Other OVER 1: 000 / 0[3–9]0 / 100 / 010 · UNDER 8: 89 /
-            9[0–7]9
+            OVER 1: 0000[1–9]0 · Other OVER 1: 000 / 0[3–9]0 / 100 / 010 · Standard UNDER 8:
+            89 / 9[0–7]9 / 899 / 898 / 998 / 889 · 1-second UNDER 8: 899 / 898 / 998 / 889
           </p>
         </CardHeader>
         <CardContent className="space-y-5">
@@ -706,6 +820,48 @@ export function SharpSniperTerminal({
                 disabled={status !== 'STOPPED' || tradeInProgressRef.current}
               />
             </label>
+            <label className="w-36 space-y-1 text-xs text-muted-foreground">
+              <span className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={takeProfitEnabled}
+                  onChange={(event) => setTakeProfitEnabled(event.target.checked)}
+                  disabled={status !== 'STOPPED' || tradeInProgressRef.current}
+                />
+                Take Profit ({auth.activeAccount?.currency ?? 'USD'})
+              </span>
+              <Input
+                type="number"
+                min="0.01"
+                step="0.01"
+                value={takeProfit}
+                onChange={(event) => setTakeProfit(event.target.value)}
+                disabled={!takeProfitEnabled || status !== 'STOPPED' || tradeInProgressRef.current}
+              />
+            </label>
+            <label className="w-36 space-y-1 text-xs text-muted-foreground">
+              <span className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={stopLossEnabled}
+                  onChange={(event) => setStopLossEnabled(event.target.checked)}
+                  disabled={status !== 'STOPPED' || tradeInProgressRef.current}
+                />
+                Stop Loss ({auth.activeAccount?.currency ?? 'USD'})
+              </span>
+              <Input
+                type="number"
+                min="0.01"
+                step="0.01"
+                value={stopLoss}
+                onChange={(event) => setStopLoss(event.target.value)}
+                disabled={!stopLossEnabled || status !== 'STOPPED' || tradeInProgressRef.current}
+              />
+            </label>
+            <span className="pb-2 text-sm font-medium">
+              Cycle P/L: {cycleProfit >= 0 ? '+' : ''}
+              {cycleProfit.toFixed(2)} {auth.activeAccount?.currency ?? 'USD'}
+            </span>
             {status === 'STOPPED' ? (
               <Button
                 type="button"
