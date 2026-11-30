@@ -32,56 +32,54 @@ const ONE_SECOND_VOLATILITY_SYMBOL_SET: ReadonlySet<string> = new Set(
   ONE_SECOND_VOLATILITY_SYMBOLS
 );
 
-const SEQUENCE_PREFIXES = [
-  [0],
-  [0, 0],
-  [0, 0, 0],
-  [0, 0, 0, 0],
-  [0, 0, 0, 1],
-  [0, 0, 0, 2],
-  [0, 0, 0, 3],
-  [0, 0, 0, 4],
-  [0, 0, 0, 5],
-  [0, 0, 0, 6],
-  [0, 0, 0, 7],
-  [0, 0, 0, 8],
-  [0, 0, 0, 9],
-  [0, 0, 0, 0, 1],
-  [0, 0, 0, 0, 2],
-  [0, 0, 0, 0, 3],
-  [0, 0, 0, 0, 4],
-  [0, 0, 0, 0, 5],
-  [0, 0, 0, 0, 6],
-  [0, 0, 0, 0, 7],
-  [0, 0, 0, 0, 8],
-  [0, 0, 0, 0, 9],
-  [0, 1],
-  [0, 3],
-  [0, 4],
-  [0, 5],
-  [0, 6],
-  [0, 7],
-  [0, 8],
-  [0, 9],
-  [1],
-  [1, 0],
-  [8],
-  [8, 8],
-  [8, 9],
-  [9],
-  [9, 9],
-  [9, 0],
-  [9, 1],
-  [9, 2],
-  [9, 3],
-  [9, 4],
-  [9, 5],
-  [9, 6],
-  [9, 7],
-];
-
 type VolatilitySymbol = (typeof VOLATILITY_SYMBOLS)[number];
 type BotStatus = 'STOPPED' | 'SCANNING' | 'TRADING' | 'COOLDOWN';
+type DigitPattern = number | readonly number[];
+
+interface TriggerPattern {
+  side: 'OVER' | 'UNDER';
+  sequence: string;
+  digits: readonly DigitPattern[];
+}
+
+const DIGITS_1_TO_9 = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+const DIGITS_2_TO_9 = [2, 3, 4, 5, 6, 7, 8, 9] as const;
+const DIGITS_3_TO_9 = [3, 4, 5, 6, 7, 8, 9] as const;
+const DIGITS_0_TO_9 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+const DIGITS_0_TO_7 = [0, 1, 2, 3, 4, 5, 6, 7] as const;
+
+const COMMON_UNDER_PATTERNS: TriggerPattern[] = [
+  { side: 'UNDER', sequence: '8->9->9', digits: [8, 9, 9] },
+  { side: 'UNDER', sequence: '8->9->8', digits: [8, 9, 8] },
+  { side: 'UNDER', sequence: '9->9->8', digits: [9, 9, 8] },
+  { side: 'UNDER', sequence: '8->8->9', digits: [8, 8, 9] },
+];
+
+const STANDARD_TRIGGER_PATTERNS: TriggerPattern[] = [
+  { side: 'OVER', sequence: '1->0->0->1', digits: [1, 0, 0, 1] },
+  { side: 'OVER', sequence: '0->0->1->0', digits: [0, 0, 1, 0] },
+  { side: 'OVER', sequence: '0->0->0->0', digits: [0, 0, 0, 0] },
+  { side: 'OVER', sequence: '1->1->0->0->1', digits: [1, 1, 0, 0, 1] },
+  { side: 'OVER', sequence: '0->1->1->0', digits: [0, 1, 1, 0] },
+  { side: 'OVER', sequence: '0->0->[1..9]->0->0', digits: [0, 0, DIGITS_1_TO_9, 0, 0] },
+  { side: 'OVER', sequence: '0->1->0->[2..9]->0', digits: [0, 1, 0, DIGITS_2_TO_9, 0] },
+  { side: 'OVER', sequence: '0->1->0->[2..9]->1', digits: [0, 1, 0, DIGITS_2_TO_9, 1] },
+  ...COMMON_UNDER_PATTERNS,
+  { side: 'UNDER', sequence: '8->9', digits: [8, 9, DIGITS_0_TO_9] },
+  { side: 'UNDER', sequence: '9->[0..7]->9', digits: [9, DIGITS_0_TO_7, 9] },
+];
+
+const ONE_SECOND_TRIGGER_PATTERNS: TriggerPattern[] = [
+  {
+    side: 'OVER',
+    sequence: '0->0->0->0->[1..9]->0',
+    digits: [0, 0, 0, 0, DIGITS_1_TO_9, 0],
+  },
+  { side: 'OVER', sequence: '0->[3..9]->0', digits: [0, DIGITS_3_TO_9, 0] },
+  { side: 'OVER', sequence: '1->0->0', digits: [1, 0, 0] },
+  { side: 'OVER', sequence: '0->1->0', digits: [0, 1, 0] },
+  ...COMMON_UNDER_PATTERNS,
+];
 
 interface MarketSnapshot {
   symbol: VolatilitySymbol;
@@ -111,7 +109,7 @@ interface TradeLogEntry {
 }
 
 interface SequenceProgress {
-  tracker: number[][];
+  tracker: number[];
   trigger: Pick<TriggerCandidate, 'side' | 'sequence'> | null;
 }
 
@@ -126,104 +124,30 @@ function percentage(samples: DigitSample[], direction: 'OVER' | 'UNDER'): number
 }
 
 function advanceSequence(
-  tracker: number[][],
+  tracker: number[],
   digit: number,
   isOneSecondVolatility: boolean
 ): SequenceProgress {
-  const continuations = tracker.map((sequence) => [...sequence, digit]);
-  let trigger: SequenceProgress['trigger'] = null;
-
-  for (const sequence of continuations) {
-    const [first, second, third] = sequence;
-    if (
-      !isOneSecondVolatility &&
-      sequence.length === 3 &&
-      first === 0 &&
-      second === 0 &&
-      third === 0
-    ) {
-      trigger = { side: 'OVER', sequence: '0->0->0' };
-    } else if (
-      isOneSecondVolatility &&
-      sequence.length === 6 &&
-      first === 0 &&
-      second === 0 &&
-      third === 0 &&
-      sequence[3] === 0 &&
-      sequence[4] >= 1 &&
-      sequence[4] <= 9 &&
-      sequence[5] === 0
-    ) {
-      trigger = { side: 'OVER', sequence: '0->0->0->0->[1..9]->0' };
-    } else if (
-      sequence.length === 3 &&
-      first === 0 &&
-      second >= 3 &&
-      second <= 9 &&
-      third === 0
-    ) {
-      trigger = { side: 'OVER', sequence: '0->[3..9]->0' };
-    } else if (sequence.length === 3 && first === 1 && second === 0 && third === 0) {
-      trigger = { side: 'OVER', sequence: '1->0->0' };
-    } else if (sequence.length === 3 && first === 0 && second === 1 && third === 0) {
-      trigger = { side: 'OVER', sequence: '0->1->0' };
-    } else if (
-      sequence.length === 3 &&
-      first === 8 &&
-      second === 9 &&
-      (third === 9 || third === 8)
-    ) {
-      trigger = {
-        side: 'UNDER',
-        sequence: third === 9 ? '8->9->9' : '8->9->8',
-      };
-    } else if (
-      sequence.length === 3 &&
-      first === 9 &&
-      second === 9 &&
-      third === 8
-    ) {
-      trigger = { side: 'UNDER', sequence: '9->9->8' };
-    } else if (
-      sequence.length === 3 &&
-      first === 8 &&
-      second === 8 &&
-      third === 9
-    ) {
-      trigger = { side: 'UNDER', sequence: '8->8->9' };
-    } else if (
-      !isOneSecondVolatility &&
-      sequence.length === 3 &&
-      first === 8 &&
-      second === 9
-    ) {
-      trigger = { side: 'UNDER', sequence: '8->9' };
-    } else if (
-      !isOneSecondVolatility &&
-      sequence.length === 3 &&
-      first === 9 &&
-      second >= 0 &&
-      second <= 7 &&
-      third === 9
-    ) {
-      trigger = { side: 'UNDER', sequence: '9->[0..7]->9' };
-    }
-    if (trigger) break;
-  }
-
-  if (trigger) return { tracker: [], trigger };
-
-  const nextTracker = new Map<string, number[]>();
-  for (const sequence of [...continuations, [digit]]) {
-    const prefix = SEQUENCE_PREFIXES.find(
-      (candidate) =>
-        candidate.length === sequence.length &&
-        candidate.every((value, index) => value === sequence[index])
+  const sequence = [...tracker, digit];
+  const patterns = isOneSecondVolatility
+    ? ONE_SECOND_TRIGGER_PATTERNS
+    : STANDARD_TRIGGER_PATTERNS;
+  const trigger = patterns.reduce<TriggerPattern | null>((matched, pattern) => {
+    if (pattern.digits.length > sequence.length) return matched;
+    const matchedDigits = sequence.slice(-pattern.digits.length);
+    const matches = pattern.digits.every((expected, index) =>
+      typeof expected === 'number'
+        ? matchedDigits[index] === expected
+        : expected.includes(matchedDigits[index])
     );
-    if (prefix) nextTracker.set(prefix.join(','), prefix);
-  }
+    return matches && (!matched || pattern.digits.length > matched.digits.length)
+      ? pattern
+      : matched;
+  }, null);
 
-  return { tracker: Array.from(nextTracker.values()), trigger: null };
+  return trigger
+    ? { tracker: [], trigger: { side: trigger.side, sequence: trigger.sequence } }
+    : { tracker: sequence.slice(-5), trigger: null };
 }
 
 function isOneSecondVolatilitySymbol(symbol: VolatilitySymbol): boolean {
@@ -259,7 +183,7 @@ export function SharpSniperTerminal({
   const readyRef = useRef(false);
   const historiesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
   const pendingLiveSamplesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
-  const sequenceTrackersRef = useRef<Map<VolatilitySymbol, number[][]>>(new Map());
+  const sequenceTrackersRef = useRef<Map<VolatilitySymbol, number[]>>(new Map());
   const candidateRef = useRef<TriggerCandidate[]>([]);
   const subscriptionsRef = useRef<Array<() => Promise<void>>>([]);
   const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
@@ -268,7 +192,8 @@ export function SharpSniperTerminal({
   const manualStopRef = useRef(false);
   const cycleActiveRef = useRef(false);
   const cycleProfitRef = useRef(0);
-  const startScanningRef = useRef<() => Promise<void>>(async () => {});
+  const autoRestartLockedRef = useRef(false);
+  const startScanningRef = useRef<(isAutoRestart?: boolean) => Promise<void>>(async () => {});
   const logIdRef = useRef(0);
 
   const getMarketPip = useCallback(
@@ -421,6 +346,7 @@ export function SharpSniperTerminal({
                 : lossLimitReached
                   ? 'SL HIT / STOP 🛑'
                   : null;
+            autoRestartLockedRef.current = limitMessage !== null;
             botEnabledRef.current = false;
             tradeInProgressRef.current = false;
             readyRef.current = false;
@@ -438,7 +364,7 @@ export function SharpSniperTerminal({
             } else {
               cooldownTimerRef.current = setTimeout(() => {
                 cooldownTimerRef.current = null;
-                if (!manualStopRef.current) void startScanningRef.current();
+                if (!manualStopRef.current) void startScanningRef.current(true);
               }, 4000);
             }
             if (unsubscribeContract) {
@@ -512,7 +438,8 @@ export function SharpSniperTerminal({
     [executeTrade]
   );
 
-  const startScanning = useCallback(async () => {
+  const startScanning = useCallback(async (isAutoRestart = false) => {
+    if (isAutoRestart && autoRestartLockedRef.current) return;
     if (!ws || !isConnected || !auth.wsUrl || !auth.activeAccount) {
       setErrorMessage('Connect and log in to your Deriv account before starting Sharp Sniper.');
       return;
@@ -546,6 +473,7 @@ export function SharpSniperTerminal({
       return;
     }
 
+    if (!isAutoRestart) autoRestartLockedRef.current = false;
     botEnabledRef.current = true;
     if (!cycleActiveRef.current) {
       cycleProfitRef.current = 0;
@@ -699,7 +627,7 @@ export function SharpSniperTerminal({
           .sort((left, right) => left.epoch - right.epoch)
           .slice(-100);
         historiesRef.current.set(symbol, samples);
-        let tracker: number[][] = [];
+        let tracker: number[] = [];
         for (const tick of [...ticks].sort((left, right) => left.epoch - right.epoch)) {
           tracker = advanceSequence(
             tracker,
@@ -802,9 +730,10 @@ export function SharpSniperTerminal({
             </span>
           </div>
           <p className="text-sm text-muted-foreground">
-            One flat-stake trade at a time · Auto-restarts 4 seconds after settlement · 1-second
-            OVER 1: 0000[1–9]0 · Other OVER 1: 000 / 0[3–9]0 / 100 / 010 · Standard UNDER 8:
-            89 / 9[0–7]9 / 899 / 898 / 998 / 889 · 1-second UNDER 8: 899 / 898 / 998 / 889
+            One flat-stake trade at a time · Auto-restarts between trades until TP/SL · Standard
+            OVER 1: 1001 / 0010 / 0000 / 11001 / 0110 / 00[1–9]00 / 010[2–9][01] · 1-second
+            OVER 1: 0000[1–9]0 / 0[3–9]0 / 100 / 010 · Standard UNDER 8: 89 / 9[0–7]9 / 899 /
+            898 / 998 / 889 · 1-second UNDER 8: 899 / 898 / 998 / 889
           </p>
         </CardHeader>
         <CardContent className="space-y-5">
