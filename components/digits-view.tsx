@@ -198,13 +198,14 @@ export function DigitsView({
   const { localize, locale } = useAppTranslations();
   const digitTradeTypeOptions = getDigitTradeTypeOptions(localize);
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
-  const [activeTab, setActiveTab] = useState<'trading' | 'mwecheche'>('trading');
+  const [activeTab, setActiveTab] = useState<'trading' | 'mwecheche' | 'kingsbviii'>('trading');
   const [mwechecheSymbolLocked, setMwechecheSymbolLocked] = useState(false);
+  const [kingsbviiiSymbolLocked, setKingsbviiiSymbolLocked] = useState(false);
   const handleSymbolChange = useCallback(
     (symbol: string) => {
-      if (!mwechecheSymbolLocked) selectSymbol(symbol);
+      if (!mwechecheSymbolLocked && !kingsbviiiSymbolLocked) selectSymbol(symbol);
     },
-    [mwechecheSymbolLocked, selectSymbol]
+    [kingsbviiiSymbolLocked, mwechecheSymbolLocked, selectSymbol]
   );
 
   // Logged-out Buy opens the login/sign-up prompt instead of sending a buy that
@@ -388,6 +389,18 @@ export function DigitsView({
             >
               Mwecheche
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('kingsbviii')}
+              aria-current={activeTab === 'kingsbviii' ? 'page' : undefined}
+              className={`rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+                activeTab === 'kingsbviii'
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              kingsbviii
+            </button>
           </nav>
           {activeTab === 'trading' && (
             <div className="mx-auto w-full max-w-7xl px-1 pb-3 pt-2">
@@ -407,6 +420,21 @@ export function DigitsView({
             activeSymbol={activeSymbol}
             onSymbolChange={handleSymbolChange}
             onSymbolLockChange={setMwechecheSymbolLocked}
+            symbolLockedByOtherMode={kingsbviiiSymbolLocked}
+            isActive={activeTab === 'mwecheche'}
+          />
+        </div>
+      )}
+      {!editMode && (
+        <div className={activeTab === 'kingsbviii' ? 'block' : 'hidden'}>
+          <MwechecheTerminal
+            mode="kingsbviii"
+            symbols={symbols}
+            activeSymbol={activeSymbol}
+            onSymbolChange={handleSymbolChange}
+            onSymbolLockChange={setKingsbviiiSymbolLocked}
+            symbolLockedByOtherMode={mwechecheSymbolLocked}
+            isActive={activeTab === 'kingsbviii'}
           />
         </div>
       )}

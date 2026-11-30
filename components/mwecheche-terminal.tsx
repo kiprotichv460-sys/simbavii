@@ -20,6 +20,7 @@ const VOLATILITY_SYMBOLS = [
 
 type VolatilitySymbol = (typeof VOLATILITY_SYMBOLS)[number];
 type Direction = 'OVER' | 'UNDER';
+type TerminalMode = 'mwecheche' | 'kingsbviii';
 type BotPhase = 'main' | 'recovery';
 type StreamStatus = 'reconnecting' | 'connecting' | 'connected' | 'streaming';
 
@@ -45,6 +46,7 @@ interface TradeSettings {
   multiplier: number;
   takeProfit: number;
   stopLoss: number;
+  ignoredDigits: number[];
 }
 
 interface ParsedTick {
@@ -85,11 +87,17 @@ export function MwechecheTerminal({
   activeSymbol,
   onSymbolChange,
   onSymbolLockChange,
+  symbolLockedByOtherMode = false,
+  isActive = false,
+  mode = 'mwecheche',
 }: {
   symbols: ActiveSymbol[];
   activeSymbol: ActiveSymbol | null;
   onSymbolChange: (symbol: string) => void;
   onSymbolLockChange: (locked: boolean) => void;
+  symbolLockedByOtherMode?: boolean;
+  isActive?: boolean;
+  mode?: TerminalMode;
 }) {
   const { ws, isConnected, auth } = useDerivWSContext();
   const symbol = activeSymbol?.underlying_symbol ?? '1HZ10V';
@@ -100,6 +108,7 @@ export function MwechecheTerminal({
   const [multiplier, setMultiplier] = useState('1.3');
   const [takeProfit, setTakeProfit] = useState('10');
   const [stopLoss, setStopLoss] = useState('10');
+  const [ignoredDigits, setIgnoredDigits] = useState('');
   const [botEnabled, setBotEnabled] = useState(false);
   const [phase, setPhase] = useState<BotPhase>('main');
   const [recoveryStake, setRecoveryStake] = useState(1);
@@ -126,6 +135,7 @@ export function MwechecheTerminal({
     multiplier: Number(multiplier),
     takeProfit: Number(takeProfit),
     stopLoss: Number(stopLoss),
+    ignoredDigits: [],
   });
   settingsRef.current = {
     symbol,
@@ -136,6 +146,15 @@ export function MwechecheTerminal({
     multiplier: Number(multiplier),
     takeProfit: Number(takeProfit),
     stopLoss: Number(stopLoss),
+    ignoredDigits: ignoredDigits
+      .split(',')
+      .map((digit) => digit.trim())
+      .filter((digit) => digit !== '')
+      .map(Number)
+      .filter(
+        (digit, index, digits) =>
+          Number.isInteger(digit) && digit >= 0 && digit <= 9 && digits.indexOf(digit) === index
+      ),
   };
 
   const phaseRef = useRef<BotPhase>('main');
@@ -144,6 +163,8 @@ export function MwechecheTerminal({
   const recoveryStakeRef = useRef(1);
   const profitRef = useRef(0);
   const streakRef = useRef(0);
+  const sequenceTickCountRef = useRef(0);
+  const pendingSequenceDigitsRef = useRef<number[]>([]);
   const armedRef = useRef(false);
   const tickCountRef = useRef(0);
   const logIdRef = useRef(0);
@@ -166,6 +187,10 @@ export function MwechecheTerminal({
   }, []);
 
   useEffect(() => {
+    if (isActive) addLog(`Mode switched to ${mode === 'kingsbviii' ? 'kingsbviii' : 'Mwecheche'}.`);
+  }, [addLog, isActive, mode]);
+
+  useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -175,6 +200,8 @@ export function MwechecheTerminal({
     if (!botEnabled) {
       streakRef.current = 0;
       armedRef.current = false;
+      sequenceTickCountRef.current = 0;
+      pendingSequenceDigitsRef.current = [];
     }
   }, [botEnabled]);
 
@@ -211,6 +238,8 @@ export function MwechecheTerminal({
     const symbolPip = mainSymbolPipSize.get(symbol);
     const pipSize = pipSizeFromPip(symbolPip ?? 0.01);
     tickCountRef.current = 0;
+    sequenceTickCountRef.current = 0;
+    pendingSequenceDigitsRef.current = [];
     digitWindowRef.current = [];
     setTickCount(0);
     setDigits([]);
@@ -310,6 +339,8 @@ export function MwechecheTerminal({
 
             if (phaseAtEntry === 'main') {
               if (!won) {
+                sequenceTickCountRef.current = 0;
+                pendingSequenceDigitsRef.current = [];
                 phaseRef.current = 'recovery';
                 recoveryStakeRef.current = tradeSettings.baseStake;
                 setPhase('recovery');
@@ -317,6 +348,8 @@ export function MwechecheTerminal({
                 addLog(`Phase 2 · next tick uses DIGITODD/DIGITEVEN · stake $${tradeSettings.baseStake.toFixed(2)}.`);
               }
             } else if (won) {
+              sequenceTickCountRef.current = 0;
+              pendingSequenceDigitsRef.current = [];
               phaseRef.current = 'main';
               recoveryStakeRef.current = tradeSettings.baseStake;
               setPhase('main');
@@ -346,6 +379,27 @@ export function MwechecheTerminal({
                 addLog(`Contract stream close failed · ${getErrorMessage(error)}.`, 'negative');
               });
             }
+
+            if (
+              phaseAtEntry === 'main' &&
+              phaseRef.current === 'main' &&
+              botEnabledRef.current &&
+              pendingSequenceDigitsRef.current.length > 0
+            ) {
+              const nextDigit = pendingSequenceDigitsRef.current.shift();
+              if (nextDigit !== undefined) {
+                const currentSettings = settingsRef.current;
+                const contractType =
+                  currentSettings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+                void executeTrade(
+                  contractType,
+                  currentSettings.baseStake,
+                  currentSettings.barrier,
+                  nextDigit,
+                  'main'
+                );
+              }
+            }
           }
         );
         unsubscribeContract = subscription.unsubscribe;
@@ -354,6 +408,8 @@ export function MwechecheTerminal({
         const message = getErrorMessage(error);
         tradeInProgressRef.current = false;
         setTradeInProgress(false);
+        pendingSequenceDigitsRef.current = [];
+        sequenceTickCountRef.current = 0;
         setErrorMessage(message);
         addLog(
           `${buyAccepted ? 'Settlement stream failed' : 'BUY rejected'} · ${message}.`,
@@ -388,8 +444,54 @@ export function MwechecheTerminal({
           setTickCount(tickCountRef.current);
           setStreamStatus('streaming');
 
-          if (!botEnabledRef.current || tradeInProgressRef.current) return;
+          if (!botEnabledRef.current) return;
           const settings = settingsRef.current;
+          const sequenceMode =
+            mode === 'kingsbviii' &&
+            ((settings.direction === 'OVER' && (settings.barrier === 1 || settings.barrier === 2)) ||
+              (settings.direction === 'UNDER' && settings.barrier === 8));
+          const onSequenceTriggerSide =
+            settings.direction === 'OVER' ? digit <= settings.barrier : digit >= 8;
+
+          if (mode === 'kingsbviii' && settings.ignoredDigits.includes(digit)) {
+            if (sequenceMode) {
+              sequenceTickCountRef.current = 0;
+              pendingSequenceDigitsRef.current = [];
+            }
+            streakRef.current = 0;
+            armedRef.current = false;
+            addLog(`Digit ${digit} · ignored by Skip/Ignore filter.`);
+            return;
+          }
+
+          if (sequenceMode && phaseRef.current === 'main') {
+            if (onSequenceTriggerSide) {
+              sequenceTickCountRef.current += 1;
+              const side = settings.direction === 'OVER' ? 'Under' : 'Over';
+              addLog(
+                `${side} tick #${sequenceTickCountRef.current} (digit ${digit}) -> entered ${settings.direction} ${settings.barrier}`,
+                'positive'
+              );
+              if (tradeInProgressRef.current) {
+                pendingSequenceDigitsRef.current.push(digit);
+              } else {
+                const contractType =
+                  settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+                void executeTrade(
+                  contractType,
+                  settings.baseStake,
+                  settings.barrier,
+                  digit,
+                  'main'
+                );
+              }
+            } else {
+              sequenceTickCountRef.current = 0;
+            }
+            return;
+          }
+
+          if (tradeInProgressRef.current) return;
 
           if (phaseRef.current === 'recovery') {
             const contractType = digit % 2 === 0 ? 'DIGITEVEN' : 'DIGITODD';
@@ -477,7 +579,7 @@ export function MwechecheTerminal({
       }
       setStreamStatus('reconnecting');
     };
-  }, [addLog, auth.wsUrl, isConnected, mainSymbolPipSize, symbol, ws]);
+  }, [addLog, auth.wsUrl, isConnected, mainSymbolPipSize, mode, symbol, ws]);
 
   const scanSignals = async () => {
     if (!ws || !isConnected) {
@@ -552,6 +654,8 @@ export function MwechecheTerminal({
       setBotEnabled(false);
       streakRef.current = 0;
       armedRef.current = false;
+      sequenceTickCountRef.current = 0;
+      pendingSequenceDigitsRef.current = [];
       addLog('Bot stopped.');
       return;
     }
@@ -561,8 +665,15 @@ export function MwechecheTerminal({
       setErrorMessage('Log in to your Deriv account before starting the bot.');
       return;
     }
-    if (!Number.isFinite(parsedStake) || parsedStake <= 0) {
-      setErrorMessage('Enter a valid base stake greater than zero.');
+    if (
+      !Number.isFinite(parsedStake) ||
+      parsedStake < (mode === 'kingsbviii' ? 0.35 : Number.MIN_VALUE)
+    ) {
+      setErrorMessage(
+        mode === 'kingsbviii'
+          ? 'Enter a base stake of at least $0.35.'
+          : 'Enter a valid base stake greater than zero.'
+      );
       return;
     }
     if (!Number.isFinite(parsedMultiplier) || parsedMultiplier <= 0) {
@@ -570,11 +681,23 @@ export function MwechecheTerminal({
       return;
     }
     if (
+      mode === 'kingsbviii' &&
+      !/^\s*(?:[0-9]\s*(?:,\s*[0-9]\s*)*)?$/.test(ignoredDigits)
+    ) {
+      setErrorMessage('Skip/Ignore digits must be single digits from 0 to 9, separated by commas.');
+      return;
+    }
+    if (
       !Number.isInteger(barrier) ||
-      (direction === 'OVER' && (barrier < 0 || barrier > 8)) ||
+      (direction === 'OVER' &&
+        (mode === 'kingsbviii' ? barrier < 1 || barrier > 2 : barrier < 0 || barrier > 8)) ||
       (direction === 'UNDER' && (barrier < 1 || barrier > 9))
     ) {
-      setErrorMessage(`Enter a valid ${direction} barrier (${direction === 'OVER' ? '0–8' : '1–9'}).`);
+      setErrorMessage(
+        `Enter a valid ${direction} barrier (${
+          direction === 'OVER' ? (mode === 'kingsbviii' ? '1–2' : '0–8') : '1–9'
+        }).`
+      );
       return;
     }
     if (!Number.isInteger(streak) || streak < 1) {
@@ -588,9 +711,15 @@ export function MwechecheTerminal({
     setRecoveryStake(parsedStake);
     streakRef.current = 0;
     armedRef.current = false;
+    sequenceTickCountRef.current = 0;
+    pendingSequenceDigitsRef.current = [];
     botEnabledRef.current = true;
     setBotEnabled(true);
-    addLog(`Bot started on ${symbol}: ${direction}, barrier ${barrier}, streak ${streak}.`);
+    addLog(
+      mode === 'kingsbviii'
+        ? `Bot started on ${symbol}: ${direction} ${barrier} · base stake $${parsedStake.toFixed(2)}.`
+        : `Bot started on ${symbol}: ${direction}, barrier ${barrier}, streak ${streak}.`
+    );
   };
 
   const applySignal = (signal: Signal) => {
@@ -622,7 +751,9 @@ export function MwechecheTerminal({
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary">Burnitor Trader</p>
-          <h2 className="text-xl font-bold text-foreground sm:text-2xl">Mwecheche Trading Terminal</h2>
+          <h2 className="text-xl font-bold text-foreground sm:text-2xl">
+            {mode === 'kingsbviii' ? 'kingsbviii Trading Terminal' : 'Mwecheche Trading Terminal'}
+          </h2>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3 py-1.5 text-sm">
@@ -789,7 +920,7 @@ export function MwechecheTerminal({
                 <select
                   className="h-10 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground disabled:opacity-60"
                   value={symbol}
-                  disabled={botEnabled || tradeInProgress}
+                  disabled={botEnabled || tradeInProgress || symbolLockedByOtherMode}
                   onChange={(event) => onSymbolChange(event.target.value)}
                 >
                   {symbols.length > 0
@@ -812,7 +943,12 @@ export function MwechecheTerminal({
                   onChange={(event) => {
                     const nextDirection = event.target.value as Direction;
                     setDirection(nextDirection);
-                    if (nextDirection === 'OVER' && barrier === 9) setBarrier(8);
+                    if (
+                      nextDirection === 'OVER' &&
+                      (mode === 'kingsbviii' ? barrier < 1 || barrier > 2 : barrier === 9)
+                    ) {
+                      setBarrier(mode === 'kingsbviii' ? 2 : 8);
+                    }
                     if (nextDirection === 'UNDER' && barrier === 0) setBarrier(1);
                   }}
                 >
@@ -820,28 +956,52 @@ export function MwechecheTerminal({
                   <option value="UNDER">UNDER</option>
                 </select>
               </label>
+              {mode === 'kingsbviii' && (
+                <label className="space-y-1 text-xs text-muted-foreground">
+                  Skip/Ignore digits (comma-separated)
+                  <input
+                    className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="e.g. 1, 4, 7"
+                    value={ignoredDigits}
+                    disabled={botEnabled || tradeInProgress}
+                    onChange={(event) => setIgnoredDigits(event.target.value)}
+                  />
+                </label>
+              )}
               <label className="space-y-1 text-xs text-muted-foreground">
-                Barrier ({direction === 'OVER' ? '0–8' : '1–9'})
+                Barrier ({direction === 'OVER' ? (mode === 'kingsbviii' ? '1–2' : '0–8') : '1–9'})
                 <input
                   className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                  type="number" min={direction === 'OVER' ? '0' : '1'} max={direction === 'OVER' ? '8' : '9'} step="1" value={barrier}
+                  type="number"
+                  min={direction === 'OVER' ? (mode === 'kingsbviii' ? '1' : '0') : '1'}
+                  max={direction === 'OVER' ? (mode === 'kingsbviii' ? '2' : '8') : '9'}
+                  step="1"
+                  value={barrier}
                   disabled={botEnabled || tradeInProgress}
                   onChange={(event) => {
-                    const min = direction === 'OVER' ? 0 : 1;
-                    const max = direction === 'OVER' ? 8 : 9;
+                    const min = direction === 'OVER' ? (mode === 'kingsbviii' ? 1 : 0) : 1;
+                    const max = direction === 'OVER' ? (mode === 'kingsbviii' ? 2 : 8) : 9;
                     setBarrier(Math.max(min, Math.min(max, Math.trunc(Number(event.target.value)))));
                   }}
                 />
               </label>
-              <label className="space-y-1 text-xs text-muted-foreground">
-                Streak count
-                <input
-                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                  type="number" min="1" step="1" value={streak}
-                  disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => setStreak(Math.max(1, Number(event.target.value)))}
-                />
-              </label>
+              {!(
+                mode === 'kingsbviii' &&
+                ((direction === 'OVER' && (barrier === 1 || barrier === 2)) ||
+                  (direction === 'UNDER' && barrier === 8))
+              ) && (
+                <label className="space-y-1 text-xs text-muted-foreground">
+                  Streak count
+                  <input
+                    className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
+                    type="number" min="1" step="1" value={streak}
+                    disabled={botEnabled || tradeInProgress}
+                    onChange={(event) => setStreak(Math.max(1, Number(event.target.value)))}
+                  />
+                </label>
+              )}
               <label className="space-y-1 text-xs text-muted-foreground">
                 Base stake ($)
                 <input
