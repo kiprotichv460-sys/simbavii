@@ -21,6 +21,31 @@ const VOLATILITY_SYMBOLS = [
   '1HZ100V',
 ] as const;
 
+const SEQUENCE_PREFIXES = [
+  [0],
+  [0, 0],
+  [0, 1],
+  [0, 3],
+  [0, 4],
+  [0, 5],
+  [0, 6],
+  [0, 7],
+  [0, 8],
+  [0, 9],
+  [1],
+  [1, 0],
+  [8],
+  [9],
+  [9, 0],
+  [9, 1],
+  [9, 2],
+  [9, 3],
+  [9, 4],
+  [9, 5],
+  [9, 6],
+  [9, 7],
+];
+
 type VolatilitySymbol = (typeof VOLATILITY_SYMBOLS)[number];
 type BotStatus = 'STOPPED' | 'SCANNING' | 'TRADING';
 
@@ -51,6 +76,11 @@ interface TradeLogEntry {
   won: boolean;
 }
 
+interface SequenceProgress {
+  tracker: number[][];
+  trigger: Pick<TriggerCandidate, 'side' | 'sequence'> | null;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -61,30 +91,53 @@ function percentage(samples: DigitSample[], direction: 'OVER' | 'UNDER'): number
   return (wins / samples.length) * 100;
 }
 
-function getDigitTrigger(samples: DigitSample[]): Pick<TriggerCandidate, 'side' | 'sequence'> | null {
-  const length = samples.length;
-  if (length < 2) return null;
+function advanceSequence(tracker: number[][], digit: number): SequenceProgress {
+  const continuations = tracker.map((sequence) => [...sequence, digit]);
+  let trigger: SequenceProgress['trigger'] = null;
 
-  const previous = samples[length - 2].digit;
-  const current = samples[length - 1].digit;
-  const beforePrevious = length >= 3 ? samples[length - 3].digit : null;
-
-  if (current === 0) {
-    if (previous === 1 && beforePrevious === 0) {
-      return { side: 'OVER', sequence: '0->1->0' };
+  for (const sequence of continuations) {
+    const [first, second, third] = sequence;
+    if (sequence.length === 3 && first === 0 && second === 0 && third === 0) {
+      trigger = { side: 'OVER', sequence: '0->0->0' };
+    } else if (
+      sequence.length === 3 &&
+      first === 0 &&
+      second >= 3 &&
+      second <= 9 &&
+      third === 0
+    ) {
+      trigger = { side: 'OVER', sequence: '0->[3..9]->0' };
+    } else if (sequence.length === 3 && first === 1 && second === 0 && third === 0) {
+      trigger = { side: 'OVER', sequence: '1->0->0' };
+    } else if (sequence.length === 3 && first === 0 && second === 1 && third === 0) {
+      trigger = { side: 'OVER', sequence: '0->1->0' };
+    } else if (sequence.length === 2 && first === 8 && second === 9) {
+      trigger = { side: 'UNDER', sequence: '8->9' };
+    } else if (
+      sequence.length === 3 &&
+      first === 9 &&
+      second >= 0 &&
+      second <= 7 &&
+      third === 9
+    ) {
+      trigger = { side: 'UNDER', sequence: '9->[0..7]->9' };
     }
-    if (previous === 0) return { side: 'OVER', sequence: '0->0' };
-    if (previous === 1) return { side: 'OVER', sequence: '1->0' };
+    if (trigger) break;
   }
 
-  if (current === 9) {
-    if (previous === 8) return { side: 'UNDER', sequence: '8->9' };
-    if (previous >= 0 && previous <= 7 && beforePrevious === 9) {
-      return { side: 'UNDER', sequence: '9->[0..7]->9' };
-    }
+  if (trigger) return { tracker: [], trigger };
+
+  const nextTracker = new Map<string, number[]>();
+  for (const sequence of [...continuations, [digit]]) {
+    const prefix = SEQUENCE_PREFIXES.find(
+      (candidate) =>
+        candidate.length === sequence.length &&
+        candidate.every((value, index) => value === sequence[index])
+    );
+    if (prefix) nextTracker.set(prefix.join(','), prefix);
   }
 
-  return null;
+  return { tracker: Array.from(nextTracker.values()), trigger: null };
 }
 
 function getErrorMessage(error: unknown): string {
@@ -111,6 +164,7 @@ export function SharpSniperTerminal({
   const readyRef = useRef(false);
   const historiesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
   const pendingLiveSamplesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
+  const sequenceTrackersRef = useRef<Map<VolatilitySymbol, number[][]>>(new Map());
   const candidateRef = useRef<TriggerCandidate[]>([]);
   const subscriptionsRef = useRef<Array<() => Promise<void>>>([]);
   const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
@@ -324,6 +378,7 @@ export function SharpSniperTerminal({
     readyRef.current = false;
     historiesRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
     pendingLiveSamplesRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
+    sequenceTrackersRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
     candidateRef.current = [];
     setMarkets(
       availableMarkets.map((symbol) => ({
@@ -406,9 +461,13 @@ export function SharpSniperTerminal({
           }
 
           if (!tradeInProgressRef.current) {
-            const trigger = getDigitTrigger(history);
-            if (trigger) {
-              candidateRef.current.push({ symbol, ...trigger });
+            const progress = advanceSequence(
+              sequenceTrackersRef.current.get(symbol) ?? [],
+              digit
+            );
+            sequenceTrackersRef.current.set(symbol, progress.tracker);
+            if (progress.trigger) {
+              candidateRef.current.push({ symbol, ...progress.trigger });
               if (!selectionTimerRef.current) {
                 selectionTimerRef.current = setTimeout(() => {
                   selectionTimerRef.current = null;
@@ -442,10 +501,15 @@ export function SharpSniperTerminal({
     }
 
     const historyResults = await historyPromise;
+    const historyTickKeys = new Map<VolatilitySymbol, Set<string>>();
     for (const result of historyResults) {
       if (result.status === 'fulfilled') {
         const { symbol, ticks } = result.value;
         const liveTicks = pendingLiveSamplesRef.current.get(symbol) ?? [];
+        historyTickKeys.set(
+          symbol,
+          new Set(ticks.map((tick) => `${tick.epoch}:${tick.quote}`))
+        );
         const merged = new Map<string, DigitSample>();
         for (const tick of [...ticks, ...liveTicks]) {
           merged.set(`${tick.epoch}:${tick.quote}`, tick);
@@ -454,20 +518,30 @@ export function SharpSniperTerminal({
           .sort((left, right) => left.epoch - right.epoch)
           .slice(-100);
         historiesRef.current.set(symbol, samples);
+        let tracker: number[][] = [];
+        for (const tick of [...ticks].sort((left, right) => left.epoch - right.epoch)) {
+          tracker = advanceSequence(tracker, tick.digit).tracker;
+        }
+        sequenceTrackersRef.current.set(symbol, tracker);
         updateMarketSnapshot(symbol);
       }
     }
 
     for (const symbol of availableMarkets) {
-      const history = historiesRef.current.get(symbol) ?? [];
+      let tracker = sequenceTrackersRef.current.get(symbol) ?? [];
+      const seenPending = new Set<string>();
       const pending = [...(pendingLiveSamplesRef.current.get(symbol) ?? [])].sort(
         (left, right) => left.epoch - right.epoch
       );
       for (const sample of pending) {
-        const preceding = history.filter(({ epoch }) => epoch < sample.epoch).slice(-2);
-        const trigger = getDigitTrigger([...preceding, sample]);
-        if (trigger) candidateRef.current.push({ symbol, ...trigger });
+        const key = `${sample.epoch}:${sample.quote}`;
+        if (historyTickKeys.get(symbol)?.has(key) || seenPending.has(key)) continue;
+        seenPending.add(key);
+        const progress = advanceSequence(tracker, sample.digit);
+        tracker = progress.tracker;
+        if (progress.trigger) candidateRef.current.push({ symbol, ...progress.trigger });
       }
+      sequenceTrackersRef.current.set(symbol, tracker);
     }
     pendingLiveSamplesRef.current.clear();
 
