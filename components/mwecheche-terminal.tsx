@@ -56,11 +56,6 @@ interface ParsedTick {
   pipSize?: number;
 }
 
-interface PendingSequenceTrigger {
-  digit: number;
-  step: number;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -172,7 +167,7 @@ export function MwechecheTerminal({
   const profitRef = useRef(0);
   const streakRef = useRef(0);
   const sequenceTickCountRef = useRef(0);
-  const pendingSequenceTriggersRef = useRef<PendingSequenceTrigger[]>([]);
+  const lossConfirmationCountRef = useRef(0);
   const armedRef = useRef(false);
   const tickCountRef = useRef(0);
   const logIdRef = useRef(0);
@@ -209,7 +204,7 @@ export function MwechecheTerminal({
       streakRef.current = 0;
       armedRef.current = false;
       sequenceTickCountRef.current = 0;
-      pendingSequenceTriggersRef.current = [];
+      lossConfirmationCountRef.current = 0;
     }
   }, [botEnabled]);
 
@@ -247,7 +242,7 @@ export function MwechecheTerminal({
     const pipSize = pipSizeFromPip(symbolPip ?? 0.01);
     tickCountRef.current = 0;
     sequenceTickCountRef.current = 0;
-    pendingSequenceTriggersRef.current = [];
+    lossConfirmationCountRef.current = 0;
     digitWindowRef.current = [];
     setTickCount(0);
     setDigits([]);
@@ -358,22 +353,12 @@ export function MwechecheTerminal({
                 currentStakeRef.current = tradeSettings.baseStake;
                 setCurrentStake(tradeSettings.baseStake);
                 martingaleStepRef.current = 1;
-              } else {
-                currentStakeRef.current = Math.max(
-                  0.35,
-                  Number((currentStakeRef.current * tradeSettings.multiplier).toFixed(2))
-                );
-                setCurrentStake(currentStakeRef.current);
-                martingaleStepRef.current += 1;
-                addLog(
-                  `LOSS · next Martingale step #${martingaleStepRef.current} · stake $${currentStakeRef.current.toFixed(2)}.`,
-                  'negative'
-                );
+                sequenceTickCountRef.current = 0;
+                lossConfirmationCountRef.current = 0;
               }
             } else if (phaseAtEntry === 'main') {
               if (!won) {
                 sequenceTickCountRef.current = 0;
-                pendingSequenceTriggersRef.current = [];
                 phaseRef.current = 'recovery';
                 recoveryStakeRef.current = tradeSettings.baseStake;
                 setPhase('recovery');
@@ -382,7 +367,6 @@ export function MwechecheTerminal({
               }
             } else if (won) {
               sequenceTickCountRef.current = 0;
-              pendingSequenceTriggersRef.current = [];
               phaseRef.current = 'main';
               recoveryStakeRef.current = tradeSettings.baseStake;
               setPhase('main');
@@ -413,27 +397,6 @@ export function MwechecheTerminal({
               });
             }
 
-            if (
-              phaseAtEntry === 'main' &&
-              phaseRef.current === 'main' &&
-              botEnabledRef.current &&
-              pendingSequenceTriggersRef.current.length > 0
-            ) {
-              const nextTrigger = pendingSequenceTriggersRef.current.shift();
-              if (nextTrigger !== undefined) {
-                const currentSettings = settingsRef.current;
-                const contractType =
-                  currentSettings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-                void executeTrade(
-                  contractType,
-                  mode === 'kingsbviii' ? currentStakeRef.current : currentSettings.baseStake,
-                  currentSettings.barrier,
-                  nextTrigger.digit,
-                  'main',
-                  nextTrigger.step
-                );
-              }
-            }
           }
         );
         unsubscribeContract = subscription.unsubscribe;
@@ -442,8 +405,8 @@ export function MwechecheTerminal({
         const message = getErrorMessage(error);
         tradeInProgressRef.current = false;
         setTradeInProgress(false);
-        pendingSequenceTriggersRef.current = [];
         sequenceTickCountRef.current = 0;
+        lossConfirmationCountRef.current = 0;
         setErrorMessage(message);
         addLog(
           `${buyAccepted ? 'Settlement stream failed' : 'BUY rejected'} · ${message}.`,
@@ -479,18 +442,24 @@ export function MwechecheTerminal({
           setStreamStatus('streaming');
 
           if (!botEnabledRef.current) return;
+          if (mode === 'kingsbviii' && tradeInProgressRef.current) return;
           const settings = settingsRef.current;
           const sequenceMode =
             mode === 'kingsbviii' &&
             ((settings.direction === 'OVER' && (settings.barrier === 1 || settings.barrier === 2)) ||
-              (settings.direction === 'UNDER' && settings.barrier === 8));
+              (settings.direction === 'UNDER' && settings.barrier >= 1 && settings.barrier <= 9));
           const onSequenceTriggerSide =
-            settings.direction === 'OVER' ? digit <= settings.barrier : digit >= 8;
+            settings.direction === 'OVER' ? digit <= settings.barrier : digit >= settings.barrier;
 
           if (mode === 'kingsbviii' && settings.ignoredDigits.includes(digit)) {
             if (sequenceMode) {
               sequenceTickCountRef.current = 0;
-              pendingSequenceTriggersRef.current = [];
+              if (lossConfirmationCountRef.current > 0) {
+                addLog(
+                  `Loss confirmation ${lossConfirmationCountRef.current}/2 → 0 · digit ${digit} ignored.`,
+                );
+              }
+              lossConfirmationCountRef.current = 0;
             }
             streakRef.current = 0;
             armedRef.current = false;
@@ -501,30 +470,42 @@ export function MwechecheTerminal({
           if (sequenceMode && phaseRef.current === 'main') {
             if (onSequenceTriggerSide) {
               sequenceTickCountRef.current += 1;
+              lossConfirmationCountRef.current += 1;
               const side = settings.direction === 'OVER' ? 'Under' : 'Over';
               addLog(
-                `${side} tick #${sequenceTickCountRef.current} (digit ${digit}) -> entered ${settings.direction} ${settings.barrier}`,
+                `${side} trigger #${sequenceTickCountRef.current} · digit ${digit} · loss confirmation ${lossConfirmationCountRef.current}/2.`,
                 'positive'
               );
-              if (tradeInProgressRef.current) {
-                pendingSequenceTriggersRef.current.push({
-                  digit,
-                  step: sequenceTickCountRef.current,
-                });
-              } else {
-                const contractType =
-                  settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-                void executeTrade(
-                  contractType,
-                  currentStakeRef.current,
-                  settings.barrier,
-                  digit,
-                  'main',
-                  sequenceTickCountRef.current
+              if (lossConfirmationCountRef.current === 2) {
+                lossConfirmationCountRef.current = 0;
+                currentStakeRef.current = Math.max(
+                  0.35,
+                  Number((currentStakeRef.current * settings.multiplier).toFixed(2))
+                );
+                setCurrentStake(currentStakeRef.current);
+                martingaleStepRef.current += 1;
+                addLog(
+                  `LOSS confirmed · 2/2 consecutive ${side.toLowerCase()} triggers · next Martingale step #${martingaleStepRef.current} · stake $${currentStakeRef.current.toFixed(2)}.`,
+                  'negative'
                 );
               }
+              const contractType = settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+              void executeTrade(
+                contractType,
+                currentStakeRef.current,
+                settings.barrier,
+                digit,
+                'main',
+                sequenceTickCountRef.current
+              );
             } else {
               sequenceTickCountRef.current = 0;
+              if (lossConfirmationCountRef.current > 0) {
+                addLog(
+                  `Loss confirmation ${lossConfirmationCountRef.current}/2 → 0 · digit ${digit} broke the ${settings.direction} trigger sequence.`,
+                );
+                lossConfirmationCountRef.current = 0;
+              }
             }
             return;
           }
@@ -699,7 +680,7 @@ export function MwechecheTerminal({
       streakRef.current = 0;
       armedRef.current = false;
       sequenceTickCountRef.current = 0;
-      pendingSequenceTriggersRef.current = [];
+      lossConfirmationCountRef.current = 0;
       addLog('Bot stopped.');
       return;
     }
@@ -756,7 +737,7 @@ export function MwechecheTerminal({
     streakRef.current = 0;
     armedRef.current = false;
     sequenceTickCountRef.current = 0;
-    pendingSequenceTriggersRef.current = [];
+    lossConfirmationCountRef.current = 0;
     currentStakeRef.current = parsedStake;
     setCurrentStake(parsedStake);
     martingaleStepRef.current = 1;
@@ -1000,7 +981,10 @@ export function MwechecheTerminal({
                     ) {
                       setBarrier(mode === 'kingsbviii' ? 2 : 8);
                     }
-                    if (nextDirection === 'UNDER' && barrier === 0) setBarrier(1);
+                    if (nextDirection === 'UNDER') {
+                      if (mode === 'kingsbviii') setBarrier(8);
+                      else if (barrier === 0) setBarrier(1);
+                    }
                   }}
                 >
                   <option value="OVER">OVER</option>
@@ -1038,11 +1022,7 @@ export function MwechecheTerminal({
                   }}
                 />
               </label>
-              {!(
-                mode === 'kingsbviii' &&
-                ((direction === 'OVER' && (barrier === 1 || barrier === 2)) ||
-                  (direction === 'UNDER' && barrier === 8))
-              ) && (
+              {mode !== 'kingsbviii' && (
                 <label className="space-y-1 text-xs text-muted-foreground">
                   Streak count
                   <input
