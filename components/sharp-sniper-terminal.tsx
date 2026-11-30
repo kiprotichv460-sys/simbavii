@@ -34,7 +34,8 @@ interface MarketSnapshot {
 
 interface TriggerCandidate {
   symbol: VolatilitySymbol;
-  digit: 0 | 9;
+  side: 'OVER' | 'UNDER';
+  sequence: string;
 }
 
 interface DigitSample {
@@ -60,6 +61,32 @@ function percentage(samples: DigitSample[], direction: 'OVER' | 'UNDER'): number
   return (wins / samples.length) * 100;
 }
 
+function getDigitTrigger(samples: DigitSample[]): Pick<TriggerCandidate, 'side' | 'sequence'> | null {
+  const length = samples.length;
+  if (length < 2) return null;
+
+  const previous = samples[length - 2].digit;
+  const current = samples[length - 1].digit;
+  const beforePrevious = length >= 3 ? samples[length - 3].digit : null;
+
+  if (current === 0) {
+    if (previous === 1 && beforePrevious === 0) {
+      return { side: 'OVER', sequence: '0->1->0' };
+    }
+    if (previous === 0) return { side: 'OVER', sequence: '0->0' };
+    if (previous === 1) return { side: 'OVER', sequence: '1->0' };
+  }
+
+  if (current === 9) {
+    if (previous === 8) return { side: 'UNDER', sequence: '8->9' };
+    if (previous >= 0 && previous <= 7 && beforePrevious === 9) {
+      return { side: 'UNDER', sequence: '9->[0..7]->9' };
+    }
+  }
+
+  return null;
+}
+
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Unexpected trading error.';
 }
@@ -83,6 +110,7 @@ export function SharpSniperTerminal({
   const setupInProgressRef = useRef(false);
   const readyRef = useRef(false);
   const historiesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
+  const pendingLiveSamplesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
   const candidateRef = useRef<TriggerCandidate[]>([]);
   const subscriptionsRef = useRef<Array<() => Promise<void>>>([]);
   const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
@@ -150,10 +178,10 @@ export function SharpSniperTerminal({
 
       tradeInProgressRef.current = true;
       readyRef.current = false;
-      const contractType = candidate.digit === 0 ? 'DIGITOVER' : 'DIGITUNDER';
-      const contractLabel = candidate.digit === 0 ? 'OVER 1' : 'UNDER 8';
+      const contractType = candidate.side === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+      const contractLabel = candidate.side === 'OVER' ? 'OVER 1' : 'UNDER 8';
       setActiveTrade(
-        `${candidate.symbol} · digit ${candidate.digit} · ${contractLabel} · ${score.toFixed(1)}%`
+        `${candidate.symbol} · ${candidate.sequence} · ${contractLabel} · ${score.toFixed(1)}%`
       );
       setStatus('TRADING');
       setErrorMessage(null);
@@ -169,7 +197,7 @@ export function SharpSniperTerminal({
           duration: 1,
           duration_unit: 't',
           underlying_symbol: candidate.symbol,
-          barrier: candidate.digit === 0 ? '1' : '8',
+          barrier: candidate.side === 'OVER' ? '1' : '8',
         });
         const proposal = proposalResponse.proposal;
         if (!proposal?.id || !Number.isFinite(proposal.ask_price)) {
@@ -207,7 +235,7 @@ export function SharpSniperTerminal({
             setStatus('STOPPED');
             setActiveTrade(null);
             addLog(
-              `${won ? 'WIN' : 'LOSS'} · ${candidate.symbol} · ${score.toFixed(1)}% · digit ${candidate.digit} · ${contractLabel} · STOP 🛑 · 1/1`,
+              `${won ? 'WIN' : 'LOSS'} · ${candidate.symbol} · ${score.toFixed(1)}% · ${candidate.sequence} · ${contractLabel} · STOP 🛑 · 1/1`,
               won
             );
             if (unsubscribeContract) {
@@ -259,7 +287,7 @@ export function SharpSniperTerminal({
         order,
         score: percentage(
           historiesRef.current.get(candidate.symbol) ?? [],
-          candidate.digit === 0 ? 'OVER' : 'UNDER'
+          candidate.side
         ),
       }));
       scored.sort((left, right) => right.score - left.score || left.order - right.order);
@@ -295,6 +323,7 @@ export function SharpSniperTerminal({
     setIsInitializing(true);
     readyRef.current = false;
     historiesRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
+    pendingLiveSamplesRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
     candidateRef.current = [];
     setMarkets(
       availableMarkets.map((symbol) => ({
@@ -363,21 +392,29 @@ export function SharpSniperTerminal({
             typeof tick.pip_size === 'number' ? pipSizeFromPip(tick.pip_size) : pipSize;
           const digit = getLastDigit(tick.quote, tickPipSize);
           const history = historiesRef.current.get(symbol) ?? [];
-          history.push({ epoch: tick.epoch, quote: tick.quote, digit });
+          const sample = { epoch: tick.epoch, quote: tick.quote, digit };
+          history.push(sample);
           if (history.length > 100) history.shift();
           historiesRef.current.set(symbol, history);
           updateMarketSnapshot(symbol, digit);
 
-          if (
-            !tradeInProgressRef.current &&
-            (digit === 0 || digit === 9)
-          ) {
-            candidateRef.current.push({ symbol, digit });
-            if (readyRef.current && !selectionTimerRef.current) {
-              selectionTimerRef.current = setTimeout(() => {
-                selectionTimerRef.current = null;
-                flushCandidates(stake);
-              }, 75);
+          if (!readyRef.current) {
+            const pending = pendingLiveSamplesRef.current.get(symbol) ?? [];
+            pending.push(sample);
+            pendingLiveSamplesRef.current.set(symbol, pending);
+            return;
+          }
+
+          if (!tradeInProgressRef.current) {
+            const trigger = getDigitTrigger(history);
+            if (trigger) {
+              candidateRef.current.push({ symbol, ...trigger });
+              if (!selectionTimerRef.current) {
+                selectionTimerRef.current = setTimeout(() => {
+                  selectionTimerRef.current = null;
+                  flushCandidates(stake);
+                }, 75);
+              }
             }
           }
         });
@@ -408,18 +445,31 @@ export function SharpSniperTerminal({
     for (const result of historyResults) {
       if (result.status === 'fulfilled') {
         const { symbol, ticks } = result.value;
-        const liveTicks = historiesRef.current.get(symbol) ?? [];
+        const liveTicks = pendingLiveSamplesRef.current.get(symbol) ?? [];
         const merged = new Map<string, DigitSample>();
         for (const tick of [...ticks, ...liveTicks]) {
           merged.set(`${tick.epoch}:${tick.quote}`, tick);
         }
-        historiesRef.current.set(
-          symbol,
-          Array.from(merged.values()).sort((left, right) => left.epoch - right.epoch).slice(-100)
-        );
+        const samples = Array.from(merged.values())
+          .sort((left, right) => left.epoch - right.epoch)
+          .slice(-100);
+        historiesRef.current.set(symbol, samples);
         updateMarketSnapshot(symbol);
       }
     }
+
+    for (const symbol of availableMarkets) {
+      const history = historiesRef.current.get(symbol) ?? [];
+      const pending = [...(pendingLiveSamplesRef.current.get(symbol) ?? [])].sort(
+        (left, right) => left.epoch - right.epoch
+      );
+      for (const sample of pending) {
+        const preceding = history.filter(({ epoch }) => epoch < sample.epoch).slice(-2);
+        const trigger = getDigitTrigger([...preceding, sample]);
+        if (trigger) candidateRef.current.push({ symbol, ...trigger });
+      }
+    }
+    pendingLiveSamplesRef.current.clear();
 
     if (!botEnabledRef.current) {
       unsubscribeTicks();
@@ -482,7 +532,7 @@ export function SharpSniperTerminal({
             </span>
           </div>
           <p className="text-sm text-muted-foreground">
-            One automatic trade per run · digit 0 → OVER 1 · digit 9 → UNDER 8
+            One automatic trade per run · 00 / 10 / 010 → OVER 1 · 89 / 9[0–7]9 → UNDER 8
           </p>
         </CardHeader>
         <CardContent className="space-y-5">
