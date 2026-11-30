@@ -56,6 +56,11 @@ interface ParsedTick {
   pipSize?: number;
 }
 
+interface PendingSequenceTrigger {
+  digit: number;
+  step: number;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -112,6 +117,7 @@ export function MwechecheTerminal({
   const [botEnabled, setBotEnabled] = useState(false);
   const [phase, setPhase] = useState<BotPhase>('main');
   const [recoveryStake, setRecoveryStake] = useState(1);
+  const [currentStake, setCurrentStake] = useState(1);
   const [profit, setProfit] = useState(0);
   const [tradeInProgress, setTradeInProgress] = useState(false);
   const [latestDigit, setLatestDigit] = useState<number | null>(null);
@@ -161,10 +167,12 @@ export function MwechecheTerminal({
   const botEnabledRef = useRef(false);
   const tradeInProgressRef = useRef(false);
   const recoveryStakeRef = useRef(1);
+  const currentStakeRef = useRef(1);
+  const martingaleStepRef = useRef(1);
   const profitRef = useRef(0);
   const streakRef = useRef(0);
   const sequenceTickCountRef = useRef(0);
-  const pendingSequenceDigitsRef = useRef<number[]>([]);
+  const pendingSequenceTriggersRef = useRef<PendingSequenceTrigger[]>([]);
   const armedRef = useRef(false);
   const tickCountRef = useRef(0);
   const logIdRef = useRef(0);
@@ -201,7 +209,7 @@ export function MwechecheTerminal({
       streakRef.current = 0;
       armedRef.current = false;
       sequenceTickCountRef.current = 0;
-      pendingSequenceDigitsRef.current = [];
+      pendingSequenceTriggersRef.current = [];
     }
   }, [botEnabled]);
 
@@ -239,7 +247,7 @@ export function MwechecheTerminal({
     const pipSize = pipSizeFromPip(symbolPip ?? 0.01);
     tickCountRef.current = 0;
     sequenceTickCountRef.current = 0;
-    pendingSequenceDigitsRef.current = [];
+    pendingSequenceTriggersRef.current = [];
     digitWindowRef.current = [];
     setTickCount(0);
     setDigits([]);
@@ -257,7 +265,8 @@ export function MwechecheTerminal({
       stakeAmount: number,
       tradeBarrier: number | undefined,
       entryDigit: number,
-      phaseAtEntry: BotPhase
+      phaseAtEntry: BotPhase,
+      triggerStep?: number
     ) => {
       if (tradeInProgressRef.current || !botEnabledRef.current) return;
       if (!auth.wsUrl) {
@@ -280,10 +289,15 @@ export function MwechecheTerminal({
       const amount = Number(Math.max(0.35, stakeAmount).toFixed(2));
       const tradeSettings = settingsRef.current;
       const contractLabel = contractType;
+      const martingaleStep = martingaleStepRef.current;
       tradeInProgressRef.current = true;
       setTradeInProgress(true);
       setErrorMessage(null);
-      addLog(`BUY ${contractLabel} · digit ${entryDigit} · stake $${amount.toFixed(2)}.`);
+      addLog(
+        mode === 'kingsbviii'
+          ? `BUY ${contractLabel} · ${triggerStep === undefined ? '' : `trigger #${triggerStep} · `}Martingale step #${martingaleStep} · digit ${entryDigit} · stake $${amount.toFixed(2)}.`
+          : `BUY ${contractLabel} · digit ${entryDigit} · stake $${amount.toFixed(2)}.`
+      );
 
       let buyAccepted = false;
       try {
@@ -331,16 +345,35 @@ export function MwechecheTerminal({
             profitRef.current = nextProfit;
             setProfit(nextProfit);
             addLog(
-              `${contractLabel} ${won ? 'WIN' : 'LOSS'} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`,
+              mode === 'kingsbviii'
+                ? `${contractLabel} ${won ? 'WIN' : 'LOSS'} · ${triggerStep === undefined ? '' : `trigger #${triggerStep} · `}Martingale step #${martingaleStep} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`
+                : `${contractLabel} ${won ? 'WIN' : 'LOSS'} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`,
               won ? 'positive' : 'negative'
             );
             tradeInProgressRef.current = false;
             setTradeInProgress(false);
 
-            if (phaseAtEntry === 'main') {
+            if (mode === 'kingsbviii') {
+              if (won) {
+                currentStakeRef.current = tradeSettings.baseStake;
+                setCurrentStake(tradeSettings.baseStake);
+                martingaleStepRef.current = 1;
+              } else {
+                currentStakeRef.current = Math.max(
+                  0.35,
+                  Number((currentStakeRef.current * tradeSettings.multiplier).toFixed(2))
+                );
+                setCurrentStake(currentStakeRef.current);
+                martingaleStepRef.current += 1;
+                addLog(
+                  `LOSS · next Martingale step #${martingaleStepRef.current} · stake $${currentStakeRef.current.toFixed(2)}.`,
+                  'negative'
+                );
+              }
+            } else if (phaseAtEntry === 'main') {
               if (!won) {
                 sequenceTickCountRef.current = 0;
-                pendingSequenceDigitsRef.current = [];
+                pendingSequenceTriggersRef.current = [];
                 phaseRef.current = 'recovery';
                 recoveryStakeRef.current = tradeSettings.baseStake;
                 setPhase('recovery');
@@ -349,7 +382,7 @@ export function MwechecheTerminal({
               }
             } else if (won) {
               sequenceTickCountRef.current = 0;
-              pendingSequenceDigitsRef.current = [];
+              pendingSequenceTriggersRef.current = [];
               phaseRef.current = 'main';
               recoveryStakeRef.current = tradeSettings.baseStake;
               setPhase('main');
@@ -384,19 +417,20 @@ export function MwechecheTerminal({
               phaseAtEntry === 'main' &&
               phaseRef.current === 'main' &&
               botEnabledRef.current &&
-              pendingSequenceDigitsRef.current.length > 0
+              pendingSequenceTriggersRef.current.length > 0
             ) {
-              const nextDigit = pendingSequenceDigitsRef.current.shift();
-              if (nextDigit !== undefined) {
+              const nextTrigger = pendingSequenceTriggersRef.current.shift();
+              if (nextTrigger !== undefined) {
                 const currentSettings = settingsRef.current;
                 const contractType =
                   currentSettings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
                 void executeTrade(
                   contractType,
-                  currentSettings.baseStake,
+                  mode === 'kingsbviii' ? currentStakeRef.current : currentSettings.baseStake,
                   currentSettings.barrier,
-                  nextDigit,
-                  'main'
+                  nextTrigger.digit,
+                  'main',
+                  nextTrigger.step
                 );
               }
             }
@@ -408,7 +442,7 @@ export function MwechecheTerminal({
         const message = getErrorMessage(error);
         tradeInProgressRef.current = false;
         setTradeInProgress(false);
-        pendingSequenceDigitsRef.current = [];
+        pendingSequenceTriggersRef.current = [];
         sequenceTickCountRef.current = 0;
         setErrorMessage(message);
         addLog(
@@ -456,7 +490,7 @@ export function MwechecheTerminal({
           if (mode === 'kingsbviii' && settings.ignoredDigits.includes(digit)) {
             if (sequenceMode) {
               sequenceTickCountRef.current = 0;
-              pendingSequenceDigitsRef.current = [];
+              pendingSequenceTriggersRef.current = [];
             }
             streakRef.current = 0;
             armedRef.current = false;
@@ -473,16 +507,20 @@ export function MwechecheTerminal({
                 'positive'
               );
               if (tradeInProgressRef.current) {
-                pendingSequenceDigitsRef.current.push(digit);
+                pendingSequenceTriggersRef.current.push({
+                  digit,
+                  step: sequenceTickCountRef.current,
+                });
               } else {
                 const contractType =
                   settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
                 void executeTrade(
                   contractType,
-                  settings.baseStake,
+                  currentStakeRef.current,
                   settings.barrier,
                   digit,
-                  'main'
+                  'main',
+                  sequenceTickCountRef.current
                 );
               }
             } else {
@@ -527,7 +565,13 @@ export function MwechecheTerminal({
             addLog(`Digit ${digit} · confirmation ✓ · ${settings.direction} ${settings.streak}/${settings.streak}.`, 'positive');
             streakRef.current = 0;
             armedRef.current = false;
-            void executeTrade(contractType, settings.baseStake, settings.barrier, digit, 'main');
+            void executeTrade(
+              contractType,
+              mode === 'kingsbviii' ? currentStakeRef.current : settings.baseStake,
+              settings.barrier,
+              digit,
+              'main'
+            );
           } else if (streakRef.current > 0) {
             addLog(`Digit ${digit} · streak ${streakRef.current}/${settings.streak} → 0 (break).`);
             streakRef.current = 0;
@@ -655,7 +699,7 @@ export function MwechecheTerminal({
       streakRef.current = 0;
       armedRef.current = false;
       sequenceTickCountRef.current = 0;
-      pendingSequenceDigitsRef.current = [];
+      pendingSequenceTriggersRef.current = [];
       addLog('Bot stopped.');
       return;
     }
@@ -712,7 +756,10 @@ export function MwechecheTerminal({
     streakRef.current = 0;
     armedRef.current = false;
     sequenceTickCountRef.current = 0;
-    pendingSequenceDigitsRef.current = [];
+    pendingSequenceTriggersRef.current = [];
+    currentStakeRef.current = parsedStake;
+    setCurrentStake(parsedStake);
+    martingaleStepRef.current = 1;
     botEnabledRef.current = true;
     setBotEnabled(true);
     addLog(
@@ -905,12 +952,16 @@ export function MwechecheTerminal({
               <div>
                 <h3 className="font-semibold text-foreground">Bot controls</h3>
                 <p className="text-xs text-muted-foreground">
-                  {phase === 'main' ? 'Phase 1 · Over/Under entry' : 'Phase 2 · Even/Odd recovery'}
+                  {mode === 'kingsbviii'
+                    ? 'Over/Under · Direct Martingale'
+                    : phase === 'main'
+                      ? 'Phase 1 · Over/Under entry'
+                      : 'Phase 2 · Even/Odd recovery'}
                   {tradeInProgress ? ' · Contract settling' : ''}
                 </p>
               </div>
               <span className="rounded-full bg-background px-2.5 py-1 text-xs font-medium text-primary">
-                {phase === 'main' ? 'MAIN' : 'RECOVERY'}
+                {mode === 'kingsbviii' ? 'MARTINGALE' : phase === 'main' ? 'MAIN' : 'RECOVERY'}
               </span>
             </div>
 
@@ -1041,8 +1092,12 @@ export function MwechecheTerminal({
             </div>
 
             <div className="mt-3 flex items-center justify-between rounded-lg bg-background px-3 py-2 text-sm">
-              <span className="text-muted-foreground">Next recovery stake</span>
-              <span className="font-semibold tabular-nums text-primary">${recoveryStake.toFixed(2)}</span>
+              <span className="text-muted-foreground">
+                {mode === 'kingsbviii' ? 'Current stake' : 'Next recovery stake'}
+              </span>
+              <span className="font-semibold tabular-nums text-primary">
+                ${(mode === 'kingsbviii' ? currentStake : recoveryStake).toFixed(2)}
+              </span>
             </div>
             <button
               type="button"
