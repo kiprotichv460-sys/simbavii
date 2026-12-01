@@ -1,0 +1,375 @@
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import type { ActiveSymbol } from '@deriv/core';
+import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  alignCandleTime,
+  analyzeM5Fire,
+  type M5FireCandle,
+} from '@/lib/m5fire-analysis';
+
+const TIMEFRAMES = [
+  { label: '5m', seconds: 300 },
+  { label: '15m', seconds: 900 },
+  { label: '1h', seconds: 3600 },
+] as const;
+
+type MarketGroup = 'Forex' | 'Gold' | 'Volatility';
+
+function marketGroup(symbol: ActiveSymbol): MarketGroup | null {
+  const code = symbol.underlying_symbol.toUpperCase();
+  const name = symbol.underlying_symbol_name.toLowerCase();
+  const market = symbol.market.toLowerCase();
+  const submarket = symbol.submarket.toLowerCase();
+  if (code.includes('XAU') || name.includes('gold')) return 'Gold';
+  if (
+    market === 'forex' ||
+    market.includes('forex') ||
+    submarket.includes('forex') ||
+    symbol.underlying_symbol_type.toLowerCase().includes('forex')
+  ) return 'Forex';
+  if (
+    submarket.includes('volatility') ||
+    name.includes('volatility') ||
+    /^R_\d+$/i.test(symbol.underlying_symbol) ||
+    /^1HZ\d+V$/i.test(symbol.underlying_symbol)
+  ) return 'Volatility';
+  return null;
+}
+
+function normalizeCandle(raw: Record<string, unknown>, granularity: number): M5FireCandle | null {
+  const rawTime = Number(raw.epoch ?? raw.open_time);
+  const open = Number(raw.open);
+  const high = Number(raw.high);
+  const low = Number(raw.low);
+  const close = Number(raw.close);
+  if (![rawTime, open, high, low, close].every(Number.isFinite)) return null;
+  return {
+    time: alignCandleTime(rawTime, granularity),
+    open,
+    high,
+    low,
+    close,
+    activity: 0,
+  };
+}
+
+function readLiveCandle(data: Record<string, unknown>, granularity: number): M5FireCandle | null {
+  if (typeof data.ohlc !== 'object' || data.ohlc === null) return null;
+  const candle = normalizeCandle(data.ohlc as Record<string, unknown>, granularity);
+  return candle ? { ...candle, activity: 1 } : null;
+}
+
+function mergeLiveCandle(
+  candles: M5FireCandle[],
+  update: M5FireCandle,
+  granularity: number
+): M5FireCandle[] {
+  const aligned = { ...update, time: alignCandleTime(update.time, granularity) };
+  const last = candles[candles.length - 1];
+  if (last?.time === aligned.time) {
+    const merged = {
+      ...aligned,
+      open: last.open,
+      high: Math.max(last.high, aligned.high),
+      low: Math.min(last.low, aligned.low),
+      activity: last.activity + 1,
+    };
+    return [...candles.slice(0, -1), merged];
+  }
+  if (last && aligned.time < last.time) return candles;
+  return [...candles, aligned].slice(-150);
+}
+
+function CandleChart({ candles }: { candles: M5FireCandle[] }) {
+  const chartCandles = candles.slice(-70);
+  const highs = chartCandles.map((candle) => candle.high);
+  const lows = chartCandles.map((candle) => candle.low);
+  const maxPrice = Math.max(...highs);
+  const minPrice = Math.min(...lows);
+  const range = maxPrice - minPrice || Math.abs(maxPrice) * 0.001 || 1;
+  const width = 800;
+  const height = 300;
+  const padding = 18;
+  const plotHeight = height - padding * 2;
+  const candleWidth = Math.max(3, (width - padding * 2) / chartCandles.length * 0.6);
+  const y = (price: number) => padding + ((maxPrice - price) / range) * plotHeight;
+
+  return (
+    <div className="w-full overflow-hidden rounded-lg border border-border bg-black/20">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="h-[240px] w-full sm:h-[300px]"
+        role="img"
+        aria-label="M5FIRE live candlestick chart"
+      >
+        {[0.25, 0.5, 0.75].map((fraction) => (
+          <line
+            key={fraction}
+            x1={padding}
+            x2={width - padding}
+            y1={padding + plotHeight * fraction}
+            y2={padding + plotHeight * fraction}
+            stroke="currentColor"
+            className="text-border"
+            strokeOpacity="0.5"
+            strokeDasharray="3 5"
+          />
+        ))}
+        {chartCandles.map((candle, index) => {
+          const x = padding + (index + 0.5) * ((width - padding * 2) / chartCandles.length);
+          const bullish = candle.close >= candle.open;
+          const top = y(Math.max(candle.open, candle.close));
+          const bodyHeight = Math.max(1.5, Math.abs(y(candle.open) - y(candle.close)));
+          const color = bullish ? '#10b981' : '#f43f5e';
+          return (
+            <g key={`${candle.time}-${index}`} fill={color} stroke={color}>
+              <line x1={x} x2={x} y1={y(candle.high)} y2={y(candle.low)} strokeWidth="1.5" />
+              <rect
+                x={x - candleWidth / 2}
+                y={top}
+                width={candleWidth}
+                height={bodyHeight}
+                rx="1"
+              />
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+export function M5FireTerminal({ isActive }: { isActive: boolean }) {
+  const { ws, isConnected } = useDerivWSContext();
+  const [symbols, setSymbols] = useState<ActiveSymbol[]>([]);
+  const [selectedSymbol, setSelectedSymbol] = useState('');
+  const [timeframe, setTimeframe] = useState<number>(300);
+  const [candlesByTimeframe, setCandlesByTimeframe] = useState<Record<number, M5FireCandle[]>>({});
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const groupedSymbols = useMemo(() => {
+    const groups: Record<MarketGroup, ActiveSymbol[]> = {
+      Forex: [],
+      Gold: [],
+      Volatility: [],
+    };
+    for (const symbol of symbols) {
+      const group = marketGroup(symbol);
+      if (group) groups[group].push(symbol);
+    }
+    for (const group of Object.values(groups)) {
+      group.sort((left, right) =>
+        left.underlying_symbol_name.localeCompare(right.underlying_symbol_name)
+      );
+    }
+    return groups;
+  }, [symbols]);
+
+  useEffect(() => {
+    if (!isActive || !ws || !isConnected) return;
+    let disposed = false;
+    ws.send<{ active_symbols?: ActiveSymbol[] }>({ active_symbols: 'full' })
+      .then((response) => {
+        if (disposed) return;
+        const available = (response.active_symbols ?? []).filter((symbol) => marketGroup(symbol));
+        setSymbols(available);
+        const preferred = available.find((symbol) => symbol.underlying_symbol === 'frxEURUSD') ??
+          available.find((symbol) => marketGroup(symbol) === 'Forex') ??
+          available[0];
+        setSelectedSymbol(preferred?.underlying_symbol ?? '');
+        if (!preferred) setError('No supported Forex, Gold, or Volatility markets are available.');
+      })
+      .catch((cause: unknown) => {
+        if (!disposed) setError(cause instanceof Error ? cause.message : 'Market list could not be loaded.');
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [isActive, ws, isConnected]);
+
+  useEffect(() => {
+    if (!isActive || !ws || !isConnected || !selectedSymbol) return;
+    let disposed = false;
+    const unsubscribers: Array<() => Promise<void>> = [];
+    const granularities = [...new Set([timeframe, 900])];
+    setIsLoading(true);
+    setError(null);
+    setCandlesByTimeframe({});
+
+    const loadCandles = async (granularity: number) => {
+      const history = await ws.send<{
+        candles?: Array<Record<string, unknown>>;
+      }>({
+        ticks_history: selectedSymbol,
+        end: 'latest',
+        count: 150,
+        style: 'candles',
+        granularity,
+        adjust_start_time: 1,
+      });
+      if (disposed) return;
+      const initial = (history.candles ?? [])
+        .map((candle) => normalizeCandle(candle, granularity))
+        .filter((candle): candle is M5FireCandle => candle !== null)
+        .sort((left, right) => left.time - right.time);
+      setCandlesByTimeframe((current) => ({ ...current, [granularity]: initial }));
+
+      const subscription = await ws.subscribe(
+        {
+          ticks_history: selectedSymbol,
+          end: 'latest',
+          count: 1,
+          style: 'candles',
+          granularity,
+          adjust_start_time: 1,
+        },
+        (data) => {
+          const update = readLiveCandle(data, granularity);
+          if (!update || disposed) return;
+          setCandlesByTimeframe((current) => ({
+            ...current,
+            [granularity]: mergeLiveCandle(current[granularity] ?? [], update, granularity),
+          }));
+        }
+      );
+      if (disposed) {
+        await subscription.unsubscribe();
+        return;
+      }
+      unsubscribers.push(subscription.unsubscribe);
+    };
+
+    Promise.all(granularities.map(loadCandles))
+      .then(() => {
+        if (!disposed) setIsLoading(false);
+      })
+      .catch((cause: unknown) => {
+        if (!disposed) {
+          setIsLoading(false);
+          setError(cause instanceof Error ? cause.message : 'Candle history could not be loaded.');
+        }
+      });
+
+    return () => {
+      disposed = true;
+      for (const unsubscribe of unsubscribers) void unsubscribe();
+    };
+  }, [isActive, ws, isConnected, selectedSymbol, timeframe]);
+
+  const chartCandles = candlesByTimeframe[timeframe] ?? [];
+  const chartAnalysis = analyzeM5Fire(chartCandles);
+  const fifteenMinuteAnalysis = analyzeM5Fire(candlesByTimeframe[900] ?? []);
+  const selectedMarket = symbols.find((symbol) => symbol.underlying_symbol === selectedSymbol);
+  const currentTimeframe = TIMEFRAMES.find((item) => item.seconds === timeframe);
+
+  return (
+    <main className="mx-auto w-full max-w-7xl px-3 py-4 sm:px-4">
+      <Card>
+        <CardHeader className="gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <CardTitle className="text-xl text-primary">M5FIRE</CardTitle>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Technical market analysis · advisory only · no automatic trading
+            </p>
+          </div>
+          <label className="flex w-full flex-col gap-1 text-sm sm:max-w-sm">
+            <span className="font-medium">Market</span>
+            <select
+              value={selectedSymbol}
+              onChange={(event) => setSelectedSymbol(event.target.value)}
+              disabled={!symbols.length}
+              className="h-10 w-full rounded-md border border-input bg-background px-3 text-foreground"
+              aria-label="Select M5FIRE market"
+            >
+              {(['Forex', 'Gold', 'Volatility'] as const).map((group) => (
+                <optgroup key={group} label={group}>
+                  {groupedSymbols[group].map((symbol) => (
+                    <option key={symbol.underlying_symbol} value={symbol.underlying_symbol}>
+                      {symbol.underlying_symbol_name} ({symbol.underlying_symbol})
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </label>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex gap-2" aria-label="Chart timeframe">
+              {TIMEFRAMES.map(({ label, seconds }) => (
+                <Button
+                  key={seconds}
+                  type="button"
+                  size="sm"
+                  variant={timeframe === seconds ? 'default' : 'outline'}
+                  aria-pressed={timeframe === seconds}
+                  onClick={() => setTimeframe(seconds)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {selectedMarket?.underlying_symbol_name ?? (isConnected ? 'Loading markets…' : 'Connect to Deriv to load markets')}
+              {currentTimeframe ? ` · ${currentTimeframe.label} candles` : ''}
+            </p>
+          </div>
+
+          {error && (
+            <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              {error}
+            </p>
+          )}
+
+          {chartCandles.length ? (
+            <CandleChart candles={chartCandles} />
+          ) : (
+            <div className="flex h-[240px] items-center justify-center rounded-lg border border-border bg-black/20 text-sm text-muted-foreground sm:h-[300px]">
+              {isLoading ? 'Loading aligned candle history…' : 'Waiting for candle data'}
+            </div>
+          )}
+
+          <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_2fr]">
+            <section className="rounded-lg border border-border p-4" aria-live="polite">
+              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                Next 15m Bias
+              </p>
+              <div className="mt-1 flex items-baseline gap-2">
+                <span
+                  className={`text-2xl font-bold ${
+                    fifteenMinuteAnalysis?.bias === 'BUY'
+                      ? 'text-emerald-500'
+                      : fifteenMinuteAnalysis?.bias === 'SELL'
+                        ? 'text-rose-500'
+                        : 'text-muted-foreground'
+                  }`}
+                >
+                  {fifteenMinuteAnalysis?.bias ?? 'NEUTRAL'}
+                </span>
+                <span className="text-sm text-muted-foreground">
+                  {fifteenMinuteAnalysis ? `${fifteenMinuteAnalysis.confidence}% confidence` : 'Building 15m history'}
+                </span>
+              </div>
+            </section>
+            <section className="rounded-lg border border-border p-4">
+              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                {currentTimeframe?.label ?? 'Chart'} technical summary
+              </p>
+              <p className="mt-1 text-sm">
+                {chartAnalysis?.summary ?? 'Analysis appears after sufficient aligned candles load.'}
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                {chartAnalysis?.context ?? 'Moon phase and Gann angle are informational context only.'}
+              </p>
+            </section>
+          </div>
+        </CardContent>
+      </Card>
+    </main>
+  );
+}

@@ -22,6 +22,7 @@ import { SymbolSelector } from '@/components/custom/symbol-selector';
 import { ThemeToggle } from '@/components/custom/theme-toggle';
 import { MwechecheTerminal } from '@/components/mwecheche-terminal';
 import { SharpSniperTerminal } from '@/components/sharp-sniper-terminal';
+import { M5FireTerminal } from '@/components/m5fire-terminal';
 import type {
   AuthState,
   DerivAccount,
@@ -200,7 +201,7 @@ export function DigitsView({
   const digitTradeTypeOptions = getDigitTradeTypeOptions(localize);
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    'trading' | 'mwecheche' | 'kingsbviii' | 'sharp-sniper'
+    'trading' | 'mwecheche' | 'kingsbviii' | 'sharp-sniper' | 'm5fire'
   >('trading');
   const [mwechecheSymbolLocked, setMwechecheSymbolLocked] = useState(false);
   const [kingsbviiiSymbolLocked, setKingsbviiiSymbolLocked] = useState(false);
@@ -367,12 +368,12 @@ export function DigitsView({
 
       {!editMode && (
         <div className="border-b border-border bg-background px-3 pt-3 sm:px-4">
-          <nav aria-label="Main navigation" className="mx-auto flex w-full max-w-7xl gap-2">
+          <nav aria-label="Main navigation" className="mx-auto flex w-full max-w-7xl gap-2 overflow-x-auto">
             <button
               type="button"
               onClick={() => setActiveTab('trading')}
               aria-current={activeTab === 'trading' ? 'page' : undefined}
-              className={`rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+              className={`shrink-0 rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
                 activeTab === 'trading'
                   ? 'border-primary text-primary'
                   : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -384,7 +385,7 @@ export function DigitsView({
               type="button"
               onClick={() => setActiveTab('mwecheche')}
               aria-current={activeTab === 'mwecheche' ? 'page' : undefined}
-              className={`rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+              className={`shrink-0 rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
                 activeTab === 'mwecheche'
                   ? 'border-primary text-primary'
                   : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -396,7 +397,7 @@ export function DigitsView({
               type="button"
               onClick={() => setActiveTab('kingsbviii')}
               aria-current={activeTab === 'kingsbviii' ? 'page' : undefined}
-              className={`rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+              className={`shrink-0 rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
                 activeTab === 'kingsbviii'
                   ? 'border-primary text-primary'
                   : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -408,13 +409,25 @@ export function DigitsView({
               type="button"
               onClick={() => setActiveTab('sharp-sniper')}
               aria-current={activeTab === 'sharp-sniper' ? 'page' : undefined}
-              className={`rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+              className={`shrink-0 rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
                 activeTab === 'sharp-sniper'
                   ? 'border-primary text-primary'
                   : 'border-transparent text-muted-foreground hover:text-foreground'
               }`}
             >
               Sharp Sniper
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('m5fire')}
+              aria-current={activeTab === 'm5fire' ? 'page' : undefined}
+              className={`shrink-0 rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+                activeTab === 'm5fire'
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              M5FIRE
             </button>
           </nav>
           {activeTab === 'trading' && (
@@ -456,6 +469,11 @@ export function DigitsView({
       {!editMode && (
         <div className={activeTab === 'sharp-sniper' ? 'block' : 'hidden'}>
           <SharpSniperTerminal symbols={symbols} />
+        </div>
+      )}
+      {!editMode && (
+        <div className={activeTab === 'm5fire' ? 'block' : 'hidden'}>
+          <M5FireTerminal isActive={activeTab === 'm5fire'} />
         </div>
       )}
 
