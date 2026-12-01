@@ -4,6 +4,8 @@ A self-hosted digit trading app built on the Deriv WebSocket API. Supports Match
 
 The M5FIRE tab provides read-only candlestick analysis for available Forex pairs, Gold, and Volatility indices on 5-minute, 15-minute, and 1-hour charts. It does not place trades.
 
+The `kingsbviii` terminal scans supported Volatility, 1-second Volatility, and Jump indices using rolling 100-tick digit percentages. It supports OVER 2/3 and UNDER 7/6 entries, configurable Martingale recovery, and Take Profit/Stop Loss trading limits.
+
 ## Prerequisites
 
 - Node.js 18.18 or later

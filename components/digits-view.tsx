@@ -21,6 +21,7 @@ import { TradeTypeChips } from '@/components/custom/trade-type-chips';
 import { SymbolSelector } from '@/components/custom/symbol-selector';
 import { ThemeToggle } from '@/components/custom/theme-toggle';
 import { MwechecheTerminal } from '@/components/mwecheche-terminal';
+import { KingsbviiiTerminal } from '@/components/kingsbviii-terminal';
 import { SharpSniperTerminal } from '@/components/sharp-sniper-terminal';
 import { M5FireTerminal } from '@/components/m5fire-terminal';
 import type {
@@ -455,14 +456,10 @@ export function DigitsView({
       )}
       {!editMode && (
         <div className={activeTab === 'kingsbviii' ? 'block' : 'hidden'}>
-          <MwechecheTerminal
-            mode="kingsbviii"
+          <KingsbviiiTerminal
             symbols={symbols}
-            activeSymbol={activeSymbol}
-            onSymbolChange={handleSymbolChange}
             onSymbolLockChange={setKingsbviiiSymbolLocked}
             symbolLockedByOtherMode={mwechecheSymbolLocked}
-            isActive={activeTab === 'kingsbviii'}
           />
         </div>
       )}
