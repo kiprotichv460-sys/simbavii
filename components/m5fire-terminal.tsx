@@ -19,13 +19,23 @@ const TIMEFRAMES = [
 
 type MarketGroup = 'Forex' | 'Gold' | 'Volatility';
 
-function marketGroup(symbol: ActiveSymbol): MarketGroup | null {
-  const underlyingSymbol = symbol.underlying_symbol ?? '';
+function readString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function symbolName(symbol: ActiveSymbol): string {
+  return readString(symbol.underlying_symbol_name) || readString(symbol.underlying_symbol);
+}
+
+function marketGroup(symbol: ActiveSymbol | null | undefined): MarketGroup | null {
+  if (!symbol || typeof symbol !== 'object') return null;
+  const underlyingSymbol = readString(symbol.underlying_symbol);
+  if (!underlyingSymbol) return null;
   const code = underlyingSymbol.toUpperCase();
-  const name = (symbol.underlying_symbol_name ?? '').toLowerCase();
-  const market = (symbol.market ?? '').toLowerCase();
-  const submarket = (symbol.submarket ?? '').toLowerCase();
-  const symbolType = (symbol.underlying_symbol_type ?? '').toLowerCase();
+  const name = readString(symbol.underlying_symbol_name).toLowerCase();
+  const market = readString(symbol.market).toLowerCase();
+  const submarket = readString(symbol.submarket).toLowerCase();
+  const symbolType = readString(symbol.underlying_symbol_type).toLowerCase();
   if (code.includes('XAU') || name.includes('gold')) return 'Gold';
   if (
     market === 'forex' ||
@@ -165,11 +175,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
       if (group) groups[group].push(symbol);
     }
     for (const group of Object.values(groups)) {
-      group.sort((left, right) =>
-        (left.underlying_symbol_name ?? left.underlying_symbol ?? '').localeCompare(
-          right.underlying_symbol_name ?? right.underlying_symbol ?? ''
-        )
-      );
+      group.sort((left, right) => symbolName(left).localeCompare(symbolName(right)));
     }
     return groups;
   }, [symbols]);
@@ -294,7 +300,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
                 <optgroup key={group} label={group}>
                   {groupedSymbols[group].map((symbol) => (
                     <option key={symbol.underlying_symbol} value={symbol.underlying_symbol}>
-                      {symbol.underlying_symbol_name ?? symbol.underlying_symbol} ({symbol.underlying_symbol})
+                      {symbolName(symbol)} ({symbol.underlying_symbol})
                     </option>
                   ))}
                 </optgroup>
