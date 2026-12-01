@@ -15,6 +15,7 @@ export interface M5FireAnalysis {
   summary: string;
   context: string;
   score: number;
+  nextCandleEstimate: M5FireCandle;
 }
 
 const LUNAR_MONTH_SECONDS = 29.530588853 * 24 * 60 * 60;
@@ -212,7 +213,10 @@ function structureDirection(pivots: Pivot[]): { score: number; label: string } {
   return { score: 0, label: 'range structure' };
 }
 
-export function analyzeM5Fire(candles: M5FireCandle[]): M5FireAnalysis | null {
+export function analyzeM5Fire(
+  candles: M5FireCandle[],
+  granularity = 300
+): M5FireAnalysis | null {
   const valid = candles.filter((candle) =>
     [candle.time, candle.open, candle.high, candle.low, candle.close].every(Number.isFinite)
   );
@@ -344,7 +348,20 @@ export function analyzeM5Fire(candles: M5FireCandle[]): M5FireAnalysis | null {
   const confidence = Math.round(Math.min(92, 50 + Math.min(Math.abs(score), 8) * 5));
   const summary = `${notes.slice(0, 3).join(' · ')} · RSI ${rsiValue.toFixed(0)}`;
   const context = `Moon: ${lunarPhase(valid[valid.length - 1].time)} · Gann slope: ${gannContext} · tick activity proxy${range > 0 ? '' : ' unavailable'}`;
-  return { bias, confidence, summary, context, score };
+  const candleRange = volatility || Math.max(Math.abs(price) * 0.000001, Number.EPSILON);
+  const estimatedBody = candleRange * (0.2 + ((confidence - 50) / 42) * 0.45);
+  const direction = bias === 'BUY' ? 1 : bias === 'SELL' ? -1 : 0;
+  const estimatedClose = price + direction * estimatedBody;
+  const wick = candleRange * 0.2;
+  const nextCandleEstimate: M5FireCandle = {
+    time: alignCandleTime(valid[valid.length - 1].time, granularity) + granularity,
+    open: price,
+    high: Math.max(price, estimatedClose) + wick,
+    low: Math.min(price, estimatedClose) - wick,
+    close: estimatedClose,
+    activity: 0,
+  };
+  return { bias, confidence, summary, context, score, nextCandleEstimate };
 }
 
 export function alignCandleTime(epoch: number, granularity: number): number {

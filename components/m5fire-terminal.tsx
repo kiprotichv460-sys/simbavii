@@ -1,10 +1,12 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ActiveSymbol } from '@deriv/core';
+import { toast } from 'sonner';
 import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { pipSizeFromPip } from '@/lib/digit-stats';
 import {
   alignCandleTime,
   analyzeM5Fire,
@@ -96,10 +98,17 @@ function mergeLiveCandle(
   return [...candles, aligned].slice(-150);
 }
 
-function CandleChart({ candles }: { candles: M5FireCandle[] }) {
+function CandleChart({
+  candles,
+  forecast,
+}: {
+  candles: M5FireCandle[];
+  forecast?: M5FireCandle;
+}) {
   const chartCandles = candles.slice(-70);
-  const highs = chartCandles.map((candle) => candle.high);
-  const lows = chartCandles.map((candle) => candle.low);
+  const displayCandles = forecast ? [...chartCandles, forecast] : chartCandles;
+  const highs = displayCandles.map((candle) => candle.high);
+  const lows = displayCandles.map((candle) => candle.low);
   const maxPrice = Math.max(...highs);
   const minPrice = Math.min(...lows);
   const range = maxPrice - minPrice || Math.abs(maxPrice) * 0.001 || 1;
@@ -107,7 +116,7 @@ function CandleChart({ candles }: { candles: M5FireCandle[] }) {
   const height = 300;
   const padding = 18;
   const plotHeight = height - padding * 2;
-  const candleWidth = Math.max(3, (width - padding * 2) / chartCandles.length * 0.6);
+  const candleWidth = Math.max(3, (width - padding * 2) / displayCandles.length * 0.6);
   const y = (price: number) => padding + ((maxPrice - price) / range) * plotHeight;
 
   return (
@@ -116,7 +125,7 @@ function CandleChart({ candles }: { candles: M5FireCandle[] }) {
         viewBox={`0 0 ${width} ${height}`}
         className="h-[240px] w-full sm:h-[300px]"
         role="img"
-        aria-label="M5FIRE live candlestick chart"
+        aria-label={forecast ? 'M5FIRE live chart with next candle estimate' : 'M5FIRE live candlestick chart'}
       >
         {[0.25, 0.5, 0.75].map((fraction) => (
           <line
@@ -131,26 +140,46 @@ function CandleChart({ candles }: { candles: M5FireCandle[] }) {
             strokeDasharray="3 5"
           />
         ))}
-        {chartCandles.map((candle, index) => {
-          const x = padding + (index + 0.5) * ((width - padding * 2) / chartCandles.length);
+        {displayCandles.map((candle, index) => {
+          const isForecast = forecast !== undefined && index === displayCandles.length - 1;
+          const x = padding + (index + 0.5) * ((width - padding * 2) / displayCandles.length);
           const bullish = candle.close >= candle.open;
           const top = y(Math.max(candle.open, candle.close));
           const bodyHeight = Math.max(1.5, Math.abs(y(candle.open) - y(candle.close)));
           const color = bullish ? '#10b981' : '#f43f5e';
           return (
-            <g key={`${candle.time}-${index}`} fill={color} stroke={color}>
-              <line x1={x} x2={x} y1={y(candle.high)} y2={y(candle.low)} strokeWidth="1.5" />
+            <g
+              key={`${candle.time}-${index}`}
+              fill={color}
+              stroke={color}
+              opacity={isForecast ? 0.75 : 1}
+            >
+              <line
+                x1={x}
+                x2={x}
+                y1={y(candle.high)}
+                y2={y(candle.low)}
+                strokeWidth="1.5"
+                strokeDasharray={isForecast ? '4 3' : undefined}
+              />
               <rect
                 x={x - candleWidth / 2}
                 y={top}
                 width={candleWidth}
                 height={bodyHeight}
                 rx="1"
+                fillOpacity={isForecast ? 0.25 : 1}
+                strokeDasharray={isForecast ? '4 3' : undefined}
               />
             </g>
           );
         })}
       </svg>
+      {forecast && (
+        <p className="px-3 pb-2 text-[11px] text-muted-foreground">
+          Outlined candle: estimated next candle
+        </p>
+      )}
     </div>
   );
 }
@@ -163,6 +192,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
   const [candlesByTimeframe, setCandlesByTimeframe] = useState<Record<number, M5FireCandle[]>>({});
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const notifiedSignalRef = useRef<string | null>(null);
 
   const groupedSymbols = useMemo(() => {
     const groups: Record<MarketGroup, ActiveSymbol[]> = {
@@ -272,10 +302,49 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
   }, [isActive, ws, isConnected, selectedSymbol, timeframe]);
 
   const chartCandles = candlesByTimeframe[timeframe] ?? [];
-  const chartAnalysis = analyzeM5Fire(chartCandles);
-  const fifteenMinuteAnalysis = analyzeM5Fire(candlesByTimeframe[900] ?? []);
+  const chartAnalysis = analyzeM5Fire(chartCandles, timeframe);
   const selectedMarket = symbols.find((symbol) => symbol.underlying_symbol === selectedSymbol);
   const currentTimeframe = TIMEFRAMES.find((item) => item.seconds === timeframe);
+  const pipSize = pipSizeFromPip(selectedMarket?.pip_size ?? 0.01);
+  const signalColor =
+    chartAnalysis?.bias === 'BUY'
+      ? 'text-emerald-500'
+      : chartAnalysis?.bias === 'SELL'
+        ? 'text-rose-500'
+        : 'text-muted-foreground';
+  const nextCandleShape =
+    chartAnalysis?.bias === 'BUY'
+      ? 'Bullish candle estimate'
+      : chartAnalysis?.bias === 'SELL'
+        ? 'Bearish candle estimate'
+        : 'Indecision candle estimate';
+
+  useEffect(() => {
+    if (!isActive) {
+      notifiedSignalRef.current = null;
+      return;
+    }
+    if (!chartAnalysis || chartAnalysis.bias === 'NEUTRAL' || !selectedSymbol) {
+      notifiedSignalRef.current = null;
+      return;
+    }
+
+    const signalKey = `${selectedSymbol}:${timeframe}:${chartAnalysis.bias}:${chartAnalysis.nextCandleEstimate.time}`;
+    if (notifiedSignalRef.current === signalKey) return;
+    notifiedSignalRef.current = signalKey;
+    toast(`${chartAnalysis.bias} signal · ${selectedMarket ? symbolName(selectedMarket) : selectedSymbol} · ${currentTimeframe?.label ?? timeframe}`, {
+      description: `${chartAnalysis.confidence}% confidence · ${nextCandleShape.toLowerCase()} (estimate only)`,
+      duration: 8000,
+    });
+  }, [
+    chartAnalysis,
+    currentTimeframe,
+    isActive,
+    nextCandleShape,
+    selectedMarket,
+    selectedSymbol,
+    timeframe,
+  ]);
 
   return (
     <main className="mx-auto w-full max-w-7xl px-3 py-4 sm:px-4">
@@ -337,7 +406,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
           )}
 
           {chartCandles.length ? (
-            <CandleChart candles={chartCandles} />
+            <CandleChart candles={chartCandles} forecast={chartAnalysis?.nextCandleEstimate} />
           ) : (
             <div className="flex h-[240px] items-center justify-center rounded-lg border border-border bg-black/20 text-sm text-muted-foreground sm:h-[300px]">
               {isLoading ? 'Loading aligned candle history…' : 'Waiting for candle data'}
@@ -347,24 +416,41 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
           <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_2fr]">
             <section className="rounded-lg border border-border p-4" aria-live="polite">
               <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                Next 15m Bias
+                {currentTimeframe?.label ?? 'Chart'} signal · next candle
               </p>
               <div className="mt-1 flex items-baseline gap-2">
-                <span
-                  className={`text-2xl font-bold ${
-                    fifteenMinuteAnalysis?.bias === 'BUY'
-                      ? 'text-emerald-500'
-                      : fifteenMinuteAnalysis?.bias === 'SELL'
-                        ? 'text-rose-500'
-                        : 'text-muted-foreground'
-                  }`}
-                >
-                  {fifteenMinuteAnalysis?.bias ?? 'NEUTRAL'}
+                <span className={`text-2xl font-bold ${signalColor}`}>
+                  {chartAnalysis?.bias ?? 'WAITING'}
                 </span>
                 <span className="text-sm text-muted-foreground">
-                  {fifteenMinuteAnalysis ? `${fifteenMinuteAnalysis.confidence}% confidence` : 'Building 15m history'}
+                  {chartAnalysis
+                    ? `${chartAnalysis.confidence}% confidence`
+                    : `Building ${currentTimeframe?.label ?? 'chart'} history`}
                 </span>
               </div>
+              {chartAnalysis && (
+                <>
+                  <p className="mt-3 text-sm font-medium">{nextCandleShape}</p>
+                  <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+                    {(
+                      [
+                        ['Open', chartAnalysis.nextCandleEstimate.open],
+                        ['High', chartAnalysis.nextCandleEstimate.high],
+                        ['Low', chartAnalysis.nextCandleEstimate.low],
+                        ['Close', chartAnalysis.nextCandleEstimate.close],
+                      ] as const
+                    ).map(([label, price]) => (
+                      <div key={label} className="flex justify-between gap-2">
+                        <dt className="text-muted-foreground">{label}</dt>
+                        <dd className="font-mono">{price.toFixed(pipSize)}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </>
+              )}
+              <p className="mt-3 text-[11px] text-muted-foreground">
+                Technical estimate only; the actual candle may differ.
+              </p>
             </section>
             <section className="rounded-lg border border-border p-4">
               <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
