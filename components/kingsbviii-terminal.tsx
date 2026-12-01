@@ -34,7 +34,6 @@ const KINGSBVIII_SYMBOLS = [
 ] as const;
 
 type KingsbviiiSymbol = (typeof KINGSBVIII_SYMBOLS)[number];
-type MarketSelection = 'ALL' | KingsbviiiSymbol;
 type Direction = 'OVER' | 'UNDER';
 type BotStatus = 'STOPPED' | 'SCANNING' | 'TRADING';
 
@@ -185,7 +184,6 @@ export function KingsbviiiTerminal({
 }) {
   const { ws, isConnected, auth } = useDerivWSContext();
   const { locale } = useAppTranslations();
-  const [selectedMarket, setSelectedMarket] = useState<MarketSelection>('ALL');
   const [percentageMarket, setPercentageMarket] = useState<KingsbviiiSymbol>('R_10');
   const [baseStake, setBaseStake] = useState('1');
   const [martingale, setMartingale] = useState('1.3');
@@ -241,14 +239,12 @@ export function KingsbviiiTerminal({
       ),
     [supportedMarkets]
   );
-  const displayedMarkets = useMemo(
+  const scannerMarkets = useMemo(
     () =>
-      selectedMarket === 'ALL'
-        ? tradableMarkets.map((item) => item.underlying_symbol)
-        : tradableMarkets.some((item) => item.underlying_symbol === selectedMarket)
-          ? [selectedMarket]
-          : [],
-    [selectedMarket, tradableMarkets]
+      tradableMarkets.some((item) => item.underlying_symbol === percentageMarket)
+        ? [percentageMarket]
+        : [],
+    [percentageMarket, tradableMarkets]
   );
   const percentageSnapshot = markets.find((market) => market.symbol === percentageMarket);
   const percentageValues =
@@ -302,7 +298,7 @@ export function KingsbviiiTerminal({
       if (!botEnabledRef.current || !readyRef.current || tradeInProgressRef.current) return;
       const setup = findBestSetup(
         historiesRef.current,
-        displayedMarkets,
+        scannerMarkets,
         recoveryPlanRef.current
       );
       const sequence = sequenceRef.current;
@@ -336,7 +332,7 @@ export function KingsbviiiTerminal({
         currentSequence.confirmations = 0;
       }
     },
-    [displayedMarkets]
+    [scannerMarkets]
   );
 
   const executeTradeRef = useRef<(setup: Setup, entryDigit: number) => Promise<void>>(
@@ -530,7 +526,7 @@ export function KingsbviiiTerminal({
     }
     if (botEnabledRef.current || tradeInProgressRef.current || isInitializing) return;
 
-    const selectedSymbols = displayedMarkets;
+    const selectedSymbols = scannerMarkets;
     if (selectedSymbols.length === 0) {
       setErrorMessage('No open, supported markets are available for the selected market.');
       return;
@@ -716,7 +712,7 @@ export function KingsbviiiTerminal({
     auth.activeAccount,
     auth.wsUrl,
     baseStake,
-    displayedMarkets,
+    scannerMarkets,
     isConnected,
     isInitializing,
     martingale,
@@ -797,7 +793,7 @@ export function KingsbviiiTerminal({
             </CardHeader>
             <CardContent className="space-y-3 p-4 pt-2 sm:p-5 sm:pt-3">
               <label className="block space-y-1 text-xs text-muted-foreground">
-                Percentage display market
+                Percentage display &amp; trading market
                 <select
                   className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground"
                   value={percentageMarket}
@@ -817,6 +813,9 @@ export function KingsbviiiTerminal({
                   })}
                 </select>
               </label>
+              <p className="text-[11px] text-muted-foreground">
+                The bot scans and trades only this market.
+              </p>
 
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -941,33 +940,6 @@ export function KingsbviiiTerminal({
             </p>
           </CardHeader>
           <CardContent className="space-y-3 p-4 pt-2 sm:p-5 sm:pt-3">
-            <label className="block space-y-1 text-xs text-muted-foreground">
-              Scan market
-              <select
-                className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground disabled:opacity-60"
-                value={selectedMarket}
-                disabled={botEnabled || tradeInProgress || isInitializing || symbolLockedByOtherMode}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  if (value === 'ALL' || isKingsbviiiSymbol(value)) {
-                    setSelectedMarket(value);
-                    if (value !== 'ALL') setPercentageMarket(value);
-                  }
-                }}
-              >
-                <option value="ALL">All open supported markets</option>
-                {KINGSBVIII_SYMBOLS.map((symbol) => {
-                  const market = supportedMarkets.find((item) => item.underlying_symbol === symbol);
-                  const isOpen = tradableMarkets.some((item) => item.underlying_symbol === symbol);
-                  return (
-                    <option key={symbol} value={symbol} disabled={!isOpen}>
-                      {getMarketLabel(symbol, supportedMarkets)} ({symbol}){isOpen ? '' : ' · unavailable'}
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
-
             <div className="grid grid-cols-2 gap-2.5">
               <label className="space-y-1 text-[11px] text-muted-foreground sm:text-xs">
                 Base stake ({accountCurrency})
