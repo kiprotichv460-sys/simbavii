@@ -11,7 +11,7 @@ import { useAppTranslations } from '@/components/custom/i18n-provider';
 import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 import { cn } from '@/lib/utils';
 
-const TICK_WINDOW = 1000;
+const TICK_WINDOW = 100;
 
 const KINGSBVIII_SYMBOLS = [
   'R_10',
@@ -107,12 +107,13 @@ function getDigitCounts(digits: number[]): number[] {
   return counts;
 }
 
-function findBestSetup(
+function evaluateSetups(
   histories: Map<KingsbviiiSymbol, DigitSample[]>,
   symbols: KingsbviiiSymbol[],
   recoveryPlan: RecoveryPlan | null
-): Setup | null {
+): { setup: Setup | null; hasTie: boolean } {
   const candidates: Setup[] = [];
+  let hasTie = false;
 
   for (const symbol of symbols) {
     const history = histories.get(symbol);
@@ -132,9 +133,11 @@ function findBestSetup(
 
       const triggerCount = Math.min(...targetDigits.map((digit) => counts[digit]));
       const triggerDigits = targetDigits.filter((digit) => counts[digit] === triggerCount);
-      if (triggerDigits.length !== 1) continue;
       const competingDigits = counts.filter((_, digit) => !targetDigits.includes(digit));
-      if (competingDigits.includes(triggerCount)) continue;
+      if (triggerDigits.length !== 1 || competingDigits.includes(triggerCount)) {
+        hasTie = true;
+        continue;
+      }
 
       const triggerDigit = triggerDigits[0];
       candidates.push({
@@ -148,15 +151,21 @@ function findBestSetup(
     }
   }
 
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0) return { setup: null, hasTie };
   candidates.sort((left, right) => left.triggerPercent - right.triggerPercent);
   if (
     candidates.length > 1 &&
-    candidates[0].triggerPercent === candidates[1].triggerPercent
+    candidates.some(
+      (candidate) =>
+        candidate.triggerPercent === candidates[0].triggerPercent &&
+        (candidate.symbol !== candidates[0].symbol ||
+          candidate.direction !== candidates[0].direction ||
+          candidate.triggerDigit !== candidates[0].triggerDigit)
+    )
   ) {
-    return null;
+    return { setup: null, hasTie: true };
   }
-  return candidates[0];
+  return { setup: candidates[0], hasTie: false };
 }
 
 function getRecoveryPlan(direction: Direction): RecoveryPlan {
@@ -250,6 +259,10 @@ export function KingsbviiiTerminal({
   const percentageValues =
     percentageSnapshot?.percentages ?? Array.from({ length: 10 }, () => 0);
   const percentageSampleCount = percentageSnapshot?.samples ?? 0;
+  const setupEvaluation = useMemo(
+    () => evaluateSetups(historiesRef.current, scannerMarkets, recoveryPlan),
+    [markets, recoveryPlan, scannerMarkets]
+  );
   const accountCurrency = auth.activeAccount?.currency ?? 'USD';
 
   const addLog = useCallback((text: string, won: boolean | null = null) => {
@@ -277,7 +290,7 @@ export function KingsbviiiTerminal({
     const history = historiesRef.current.get(symbol) ?? [];
     const counts = getDigitCounts(history.map(({ digit }) => digit));
     const percentages = counts.map((count) =>
-      history.length > 0 ? Math.round((count / history.length) * 1000) / 10 : 0
+      history.length > 0 ? Number(((count / history.length) * 100).toFixed(1)) : 0
     );
     setMarkets((current) =>
       current.map((market) =>
@@ -296,7 +309,7 @@ export function KingsbviiiTerminal({
   const processTick = useCallback(
     (symbol: KingsbviiiSymbol, digit: number) => {
       if (!botEnabledRef.current || !readyRef.current || tradeInProgressRef.current) return;
-      const setup = findBestSetup(
+      const { setup } = evaluateSetups(
         historiesRef.current,
         scannerMarkets,
         recoveryPlanRef.current
@@ -764,6 +777,24 @@ export function KingsbviiiTerminal({
   const nextPlanLabel = recoveryPlan
     ? `${recoveryPlan.direction} ${recoveryPlan.barrier}`
     : 'Auto scan';
+  const liveScanStatus = isInitializing
+    ? 'Loading the 100-tick history'
+    : tradeInProgress
+      ? 'Contract settling'
+      : !botEnabled
+        ? autoRestartLockedRef.current
+          ? 'TP/SL lock · manually reset to restart'
+          : 'Scanner stopped · start to scan'
+        : percentageSampleCount < TICK_WINDOW
+          ? `Warming 100-tick sample · ${percentageSampleCount}/${TICK_WINDOW}`
+          : setupEvaluation.hasTie
+            ? 'Equal percentages · waiting for the tie to clear'
+            : setupEvaluation.setup
+              ? sequenceRef.current.setupKey === setupEvaluation.setup.setupKey &&
+                sequenceRef.current.armed
+                ? `${setupEvaluation.setup.direction} ${setupEvaluation.setup.barrier} · digit ${setupEvaluation.setup.triggerDigit} hit · confirmations ${sequenceRef.current.confirmations}/2`
+                : `${setupEvaluation.setup.direction} ${setupEvaluation.setup.barrier} · waiting for smallest digit ${setupEvaluation.setup.triggerDigit}`
+              : 'Checking OVER/UNDER percentages · targets must be below 9.9%';
 
   return (
     <section className="mx-auto w-full max-w-7xl px-2 py-3 sm:px-4 sm:py-5">
@@ -786,9 +817,9 @@ export function KingsbviiiTerminal({
         <div className="space-y-3">
           <Card>
             <CardHeader className="space-y-1.5 p-4 pb-2 sm:p-5 sm:pb-3">
-              <CardTitle className="text-base sm:text-lg">1000-tick digit scan</CardTitle>
+              <CardTitle className="text-base sm:text-lg">100-tick digit scan</CardTitle>
               <p className="text-xs text-muted-foreground sm:text-sm">
-                Rolling last-digit frequencies · unique, non-tied trigger · two confirming ticks
+                <span>Last digit prediction</span> · rolling last 100 ticks
               </p>
             </CardHeader>
             <CardContent className="space-y-3 p-4 pt-2 sm:p-5 sm:pt-3">
@@ -797,6 +828,7 @@ export function KingsbviiiTerminal({
                 <select
                   className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground"
                   value={percentageMarket}
+                  disabled={botEnabled || tradeInProgress || isInitializing}
                   onChange={(event) => {
                     if (isKingsbviiiSymbol(event.target.value)) {
                       setPercentageMarket(event.target.value);
@@ -815,6 +847,12 @@ export function KingsbviiiTerminal({
               </label>
               <p className="text-[11px] text-muted-foreground">
                 The bot scans and trades only this market.
+              </p>
+              <p
+                className="rounded-md border border-border bg-background px-2.5 py-2 text-xs leading-snug text-muted-foreground"
+                aria-live="polite"
+              >
+                {liveScanStatus}
               </p>
 
               <div className="flex items-center justify-between gap-2">
@@ -835,7 +873,7 @@ export function KingsbviiiTerminal({
                 </span>
               </div>
 
-              <div className="grid grid-cols-5 place-items-center gap-x-1 gap-y-2 sm:gap-x-3">
+              <div className="grid grid-cols-5 place-items-center gap-x-1.5 gap-y-2 sm:gap-x-3">
                 {percentageValues.map((percentage, digit) => {
                   const maxPercentage = Math.max(...percentageValues);
                   const minPercentage = Math.min(...percentageValues);
@@ -845,7 +883,7 @@ export function KingsbviiiTerminal({
                     <div key={digit} className="flex flex-col items-center gap-1">
                       <div
                         className={cn(
-                          'flex h-10 w-10 items-center justify-center rounded-lg border text-base font-semibold sm:h-12 sm:w-12 sm:text-lg',
+                          'flex h-11 w-11 items-center justify-center rounded-lg border text-base font-semibold sm:h-14 sm:w-14 sm:text-xl',
                           'bg-muted/50 border-muted-foreground/20'
                         )}
                       >
@@ -853,7 +891,7 @@ export function KingsbviiiTerminal({
                       </div>
                       <span
                         className={cn(
-                          'text-[11px] font-mono sm:text-xs',
+                          'text-xs font-mono',
                           isHighest && 'font-semibold text-green-500',
                           isLowest && 'font-semibold text-red-500',
                           !isHighest && !isLowest && 'text-muted-foreground'
@@ -866,29 +904,6 @@ export function KingsbviiiTerminal({
                 })}
               </div>
 
-              <div className="border-t border-border pt-3">
-                <p className="mb-2 text-xs font-medium text-muted-foreground">
-                  Markets in scan ({markets.length})
-                </p>
-                <div className="grid max-h-36 grid-cols-1 gap-1 overflow-y-auto sm:grid-cols-2">
-                  {markets.map((market) => (
-                    <div
-                      key={market.symbol}
-                      className="flex min-w-0 items-center justify-between gap-2 rounded-md bg-background px-2.5 py-1.5 text-xs"
-                    >
-                      <span className="truncate font-medium">{market.symbol}</span>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {market.latestDigit ?? '—'} · {market.samples}/{TICK_WINDOW}
-                      </span>
-                    </div>
-                  ))}
-                  {markets.length === 0 && (
-                    <p className="col-span-full py-2 text-xs text-muted-foreground">
-                      Start the scanner to monitor selected markets.
-                    </p>
-                  )}
-                </div>
-              </div>
             </CardContent>
           </Card>
 
