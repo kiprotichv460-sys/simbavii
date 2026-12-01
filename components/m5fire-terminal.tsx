@@ -20,22 +20,24 @@ const TIMEFRAMES = [
 type MarketGroup = 'Forex' | 'Gold' | 'Volatility';
 
 function marketGroup(symbol: ActiveSymbol): MarketGroup | null {
-  const code = symbol.underlying_symbol.toUpperCase();
-  const name = symbol.underlying_symbol_name.toLowerCase();
-  const market = symbol.market.toLowerCase();
-  const submarket = symbol.submarket.toLowerCase();
+  const underlyingSymbol = symbol.underlying_symbol ?? '';
+  const code = underlyingSymbol.toUpperCase();
+  const name = (symbol.underlying_symbol_name ?? '').toLowerCase();
+  const market = (symbol.market ?? '').toLowerCase();
+  const submarket = (symbol.submarket ?? '').toLowerCase();
+  const symbolType = (symbol.underlying_symbol_type ?? '').toLowerCase();
   if (code.includes('XAU') || name.includes('gold')) return 'Gold';
   if (
     market === 'forex' ||
     market.includes('forex') ||
     submarket.includes('forex') ||
-    symbol.underlying_symbol_type.toLowerCase().includes('forex')
+    symbolType.includes('forex')
   ) return 'Forex';
   if (
     submarket.includes('volatility') ||
     name.includes('volatility') ||
-    /^R_\d+$/i.test(symbol.underlying_symbol) ||
-    /^1HZ\d+V$/i.test(symbol.underlying_symbol)
+    /^R_\d+$/i.test(underlyingSymbol) ||
+    /^1HZ\d+V$/i.test(underlyingSymbol)
   ) return 'Volatility';
   return null;
 }
@@ -164,7 +166,9 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
     }
     for (const group of Object.values(groups)) {
       group.sort((left, right) =>
-        left.underlying_symbol_name.localeCompare(right.underlying_symbol_name)
+        (left.underlying_symbol_name ?? left.underlying_symbol ?? '').localeCompare(
+          right.underlying_symbol_name ?? right.underlying_symbol ?? ''
+        )
       );
     }
     return groups;
@@ -290,7 +294,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
                 <optgroup key={group} label={group}>
                   {groupedSymbols[group].map((symbol) => (
                     <option key={symbol.underlying_symbol} value={symbol.underlying_symbol}>
-                      {symbol.underlying_symbol_name} ({symbol.underlying_symbol})
+                      {symbol.underlying_symbol_name ?? symbol.underlying_symbol} ({symbol.underlying_symbol})
                     </option>
                   ))}
                 </optgroup>

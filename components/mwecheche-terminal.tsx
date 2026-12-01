@@ -164,6 +164,7 @@ export function MwechecheTerminal({
   const profitRef = useRef(0);
   const streakRef = useRef(0);
   const lossConfirmationCountRef = useRef(0);
+  const cycleContractPlacedRef = useRef(false);
   const armedRef = useRef(false);
   const tickCountRef = useRef(0);
   const logIdRef = useRef(0);
@@ -200,6 +201,7 @@ export function MwechecheTerminal({
       streakRef.current = 0;
       armedRef.current = false;
       lossConfirmationCountRef.current = 0;
+      cycleContractPlacedRef.current = false;
     }
   }, [botEnabled]);
 
@@ -237,6 +239,7 @@ export function MwechecheTerminal({
     const pipSize = pipSizeFromPip(symbolPip ?? 0.01);
     tickCountRef.current = 0;
     lossConfirmationCountRef.current = 0;
+    cycleContractPlacedRef.current = false;
     digitWindowRef.current = [];
     setTickCount(0);
     setDigits([]);
@@ -424,11 +427,10 @@ export function MwechecheTerminal({
           setStreamStatus('streaming');
 
           if (!botEnabledRef.current) return;
-          if (mode === 'kingsbviii' && tradeInProgressRef.current) return;
           const settings = settingsRef.current;
           const sequenceMode =
             mode === 'kingsbviii' &&
-            ((settings.direction === 'OVER' && (settings.barrier === 1 || settings.barrier === 2)) ||
+            ((settings.direction === 'OVER' && settings.barrier >= 0 && settings.barrier <= 2) ||
               (settings.direction === 'UNDER' && settings.barrier >= 1 && settings.barrier <= 9));
           const onSequenceTriggerSide =
             settings.direction === 'OVER' ? digit <= settings.barrier : digit >= settings.barrier;
@@ -443,6 +445,7 @@ export function MwechecheTerminal({
           if (sequenceMode && phaseRef.current === 'main') {
             if (onSequenceTriggerSide) {
               lossConfirmationCountRef.current += 1;
+              const shouldBuy = !cycleContractPlacedRef.current && !tradeInProgressRef.current;
               const side = settings.direction === 'OVER' ? 'Under' : 'Over';
               const confirmationCount = lossConfirmationCountRef.current;
               if (confirmationCount < 4) {
@@ -453,20 +456,26 @@ export function MwechecheTerminal({
               }
               if (confirmationCount === 4) {
                 lossConfirmationCountRef.current = 0;
+                cycleContractPlacedRef.current = false;
                 addLog(
                   `LOSS · cycle closed at 4/4 ${side.toLowerCase()}-side digits · counter reset to 0/4 · flat stake $${settings.baseStake.toFixed(2)}.`,
                   'negative'
                 );
               }
-              const contractType = settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-              void executeTrade(
-                contractType,
-                settings.baseStake,
-                settings.barrier,
-                digit,
-                'main',
-                confirmationCount
-              );
+              if (shouldBuy) {
+                cycleContractPlacedRef.current = true;
+                const contractType = settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
+                void executeTrade(
+                  contractType,
+                  settings.baseStake,
+                  settings.barrier,
+                  digit,
+                  'main',
+                  confirmationCount
+                );
+              } else if (confirmationCount === 1 && tradeInProgressRef.current) {
+                addLog('Contract entry skipped · another Deriv contract is still open.');
+              }
             } else {
               const interruptedCount = lossConfirmationCountRef.current;
               if (interruptedCount > 0) {
@@ -476,6 +485,7 @@ export function MwechecheTerminal({
                 );
               }
               lossConfirmationCountRef.current = 0;
+              cycleContractPlacedRef.current = false;
             }
             return;
           }
@@ -684,12 +694,12 @@ export function MwechecheTerminal({
     if (
       !Number.isInteger(barrier) ||
       (direction === 'OVER' &&
-        (mode === 'kingsbviii' ? barrier < 1 || barrier > 2 : barrier < 0 || barrier > 8)) ||
+        (mode === 'kingsbviii' ? barrier < 0 || barrier > 2 : barrier < 0 || barrier > 8)) ||
       (direction === 'UNDER' && (barrier < 1 || barrier > 9))
     ) {
       setErrorMessage(
         `Enter a valid ${direction} barrier (${
-          direction === 'OVER' ? (mode === 'kingsbviii' ? '1–2' : '0–8') : '1–9'
+          direction === 'OVER' ? (mode === 'kingsbviii' ? '0–2' : '0–8') : '1–9'
         }).`
       );
       return;
@@ -942,7 +952,7 @@ export function MwechecheTerminal({
                     setDirection(nextDirection);
                     if (
                       nextDirection === 'OVER' &&
-                      (mode === 'kingsbviii' ? barrier < 1 || barrier > 2 : barrier === 9)
+                      (mode === 'kingsbviii' ? barrier < 0 || barrier > 2 : barrier === 9)
                     ) {
                       setBarrier(mode === 'kingsbviii' ? 2 : 8);
                     }
@@ -971,11 +981,11 @@ export function MwechecheTerminal({
                 </label>
               )}
               <label className="space-y-1 text-xs text-muted-foreground">
-                Barrier ({direction === 'OVER' ? (mode === 'kingsbviii' ? '1–2' : '0–8') : '1–9'})
+                Barrier ({direction === 'OVER' ? (mode === 'kingsbviii' ? '0–2' : '0–8') : '1–9'})
                 <input
                   className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
                   type="number"
-                  min={direction === 'OVER' ? (mode === 'kingsbviii' ? '1' : '0') : '1'}
+                  min={direction === 'OVER' ? (mode === 'kingsbviii' ? '0' : '0') : '1'}
                   max={direction === 'OVER' ? (mode === 'kingsbviii' ? '2' : '8') : '9'}
                   step="1"
                   value={barrier}
