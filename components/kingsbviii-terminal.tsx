@@ -11,7 +11,7 @@ import { useAppTranslations } from '@/components/custom/i18n-provider';
 import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 import { cn } from '@/lib/utils';
 
-const TICK_WINDOW = 1000;
+const TICK_WINDOW = 100;
 
 const KINGSBVIII_SYMBOLS = [
   'R_10',
@@ -47,7 +47,6 @@ interface Setup {
   symbol: KingsbviiiSymbol;
   direction: Direction;
   barrier: 2 | 3 | 6 | 7;
-  triggerDigit: number | null;
   triggerPercent: number;
   setupKey: string;
 }
@@ -56,7 +55,6 @@ interface SetupSequence {
   armed: boolean;
   confirmations: number;
   ticksWaiting: number;
-  triggerDigit: number | null;
 }
 
 interface RecoveryPlan {
@@ -81,9 +79,7 @@ interface TickData {
 
 const STRATEGIES = [
   { direction: 'OVER', barrier: 2, triggerDigits: [0, 1, 2] },
-  { direction: 'OVER', barrier: 3, triggerDigits: [0, 1, 2, 3] },
   { direction: 'UNDER', barrier: 7, triggerDigits: [7, 8, 9] },
-  { direction: 'UNDER', barrier: 6, triggerDigits: [6, 7, 8, 9] },
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -116,52 +112,27 @@ function evaluateSetups(
   marketTickCounts: Map<KingsbviiiSymbol, number>
 ): { setup: Setup | null; hasTie: boolean } {
   const candidates: Setup[] = [];
-  let hasTie = false;
+
+  if (recoveryPlan) {
+    return {
+      setup: {
+        ...recoveryPlan,
+        triggerPercent: 0,
+        setupKey: `${recoveryPlan.symbol}:${recoveryPlan.direction}:${recoveryPlan.barrier}`,
+      },
+      hasTie: false,
+    };
+  }
 
   for (const symbol of symbols) {
     const history = histories.get(symbol) ?? [];
-    if (history.length < TICK_WINDOW) continue;
-
     for (const strategy of STRATEGIES) {
-      if (
-        recoveryPlan &&
-        (symbol !== recoveryPlan.symbol ||
-          strategy.direction !== recoveryPlan.direction ||
-          strategy.barrier !== recoveryPlan.barrier)
-      ) {
-        continue;
-      }
-
       const setupKey = `${symbol}:${strategy.direction}:${strategy.barrier}`;
-      if (recoveryPlan) {
-        return {
-          setup: {
-            symbol,
-            direction: strategy.direction,
-            barrier: strategy.barrier,
-            triggerDigit: null,
-            triggerPercent: 0,
-            setupKey,
-          },
-          hasTie: false,
-        };
-      }
+      if (history.length < TICK_WINDOW) continue;
 
       const counts = getDigitCounts(history.slice(-TICK_WINDOW).map(({ digit }) => digit));
       const triggerDigits: readonly number[] = strategy.triggerDigits;
-      if (triggerDigits.some((digit) => counts[digit] / TICK_WINDOW >= 0.099)) continue;
-
-      const lowestCount = Math.min(...triggerDigits.map((digit) => counts[digit]));
-      const lowestDigits = triggerDigits.filter((digit) => counts[digit] === lowestCount);
-      if (lowestDigits.length !== 1) {
-        hasTie = true;
-        continue;
-      }
-      const triggerDigit = lowestDigits[0];
-      if (counts.some((count, digit) => !triggerDigits.includes(digit) && count === lowestCount)) {
-        hasTie = true;
-        continue;
-      }
+      if (triggerDigits.some((digit) => counts[digit] / TICK_WINDOW >= 0.1)) continue;
 
       if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) continue;
 
@@ -169,8 +140,8 @@ function evaluateSetups(
         symbol,
         direction: strategy.direction,
         barrier: strategy.barrier,
-        triggerDigit,
-        triggerPercent: (lowestCount / TICK_WINDOW) * 100,
+        triggerPercent:
+          (Math.max(...triggerDigits.map((digit) => counts[digit])) / TICK_WINDOW) * 100,
         setupKey,
       });
     }
@@ -183,7 +154,7 @@ function evaluateSetups(
   ) {
     return { setup: null, hasTie: true };
   }
-  return { setup: candidates[0] ?? null, hasTie };
+  return { setup: candidates[0] ?? null, hasTie: false };
 }
 
 function getDigitPercentages(history: DigitSample[]): number[] {
@@ -195,12 +166,8 @@ function getDigitPercentages(history: DigitSample[]): number[] {
 
 function getRecoveryPlan(
   direction: Direction,
-  previousSymbol: KingsbviiiSymbol,
-  availableSymbols: Iterable<KingsbviiiSymbol>
-): RecoveryPlan | null {
-  const symbol = Array.from(availableSymbols).find((candidate) => candidate !== previousSymbol);
-  if (!symbol) return null;
-
+  symbol: KingsbviiiSymbol
+): RecoveryPlan {
   return direction === 'OVER'
     ? { symbol, direction: 'OVER', barrier: 3 }
     : { symbol, direction: 'UNDER', barrier: 6 };
@@ -211,7 +178,7 @@ function isConfirmingDigit(direction: Direction, barrier: Setup['barrier'], digi
 }
 
 function isEntryTriggerDigit(setup: Setup, digit: number): boolean {
-  return setup.direction === 'OVER' ? digit < setup.barrier : digit > setup.barrier;
+  return setup.direction === 'OVER' ? digit <= setup.barrier : digit >= setup.barrier;
 }
 
 function getSettlementDigit(contract: Record<string, unknown>, pipSize: number): number | null {
@@ -366,27 +333,15 @@ export function KingsbviiiTerminal({
         activeSetupKeyRef.current = setup?.setupKey ?? null;
       }
       if (!setup || setup.symbol !== symbol) return;
-      if (recoveryPlanRef.current && isEntryTriggerDigit(setup, digit)) {
-        void executeTradeRef.current(setup, digit);
-        return;
-      }
+      if (recoveryPlanRef.current) return;
 
       const sequence = sequencesRef.current.get(setup.setupKey) ?? {
         armed: false,
         confirmations: 0,
         ticksWaiting: 0,
-        triggerDigit: setup.triggerDigit,
       };
-      if (sequence.triggerDigit !== setup.triggerDigit) {
-        sequence.triggerDigit = setup.triggerDigit;
-        if (sequence.armed) {
-          sequence.armed = false;
-          sequence.confirmations = 0;
-          sequence.ticksWaiting = 0;
-        }
-      }
       if (!sequence.armed) {
-        if (digit === setup.triggerDigit) {
+        if (isEntryTriggerDigit(setup, digit)) {
           sequence.armed = true;
           sequence.confirmations = 0;
           sequence.ticksWaiting = 0;
@@ -406,12 +361,11 @@ export function KingsbviiiTerminal({
               marketTickCountsRef.current
             );
             const nextSetup = evaluation.setup;
-            if (nextSetup?.symbol === symbol && digit === nextSetup.triggerDigit) {
+            if (nextSetup?.symbol === symbol && isEntryTriggerDigit(nextSetup, digit)) {
               sequencesRef.current.set(nextSetup.setupKey, {
                 armed: true,
                 confirmations: 0,
                 ticksWaiting: 0,
-                triggerDigit: nextSetup.triggerDigit,
               });
             }
             return;
@@ -428,11 +382,8 @@ export function KingsbviiiTerminal({
           void executeTradeRef.current(setup, digit);
           return;
         }
-      } else if (digit === setup.triggerDigit) {
-        sequence.confirmations = 0;
       } else {
-        sequencesRef.current.delete(setup.setupKey);
-        return;
+        sequence.confirmations = 0;
       }
       sequencesRef.current.set(setup.setupKey, sequence);
     },
@@ -537,22 +488,12 @@ export function KingsbviiiTerminal({
               setRecoveryPlan(null);
               setCurrentStake(baseStakeRef.current);
             } else {
-              nextRecoveryPlan = getRecoveryPlan(
-                setup.direction,
-                setup.symbol,
-                readySymbolsRef.current
-              );
+              nextRecoveryPlan = getRecoveryPlan(setup.direction, setup.symbol);
               recoveryPlanRef.current = nextRecoveryPlan;
-              if (nextRecoveryPlan) {
-                const nextStake = Number((stake * martingaleRef.current).toFixed(2));
-                currentStakeRef.current = nextStake;
-                setRecoveryPlan(nextRecoveryPlan);
-                setCurrentStake(nextStake);
-              } else {
-                currentStakeRef.current = baseStakeRef.current;
-                setRecoveryPlan(null);
-                setCurrentStake(baseStakeRef.current);
-              }
+              const nextStake = Number((stake * martingaleRef.current).toFixed(2));
+              currentStakeRef.current = nextStake;
+              setRecoveryPlan(nextRecoveryPlan);
+              setCurrentStake(nextStake);
             }
 
             tradeInProgressRef.current = false;
@@ -581,13 +522,28 @@ export function KingsbviiiTerminal({
               setCurrentStake(baseStakeRef.current);
               stopTickStreams();
               addLog(`SL · $${nextProfit.toFixed(2)} · locked.`);
-            } else if (!won && !nextRecoveryPlan) {
+            } else if (!won && nextRecoveryPlan && settlementDigit === null) {
               botEnabledRef.current = false;
               setBotEnabled(false);
               setStatus('STOPPED');
+              recoveryPlanRef.current = null;
+              setRecoveryPlan(null);
               stopTickStreams();
-              setErrorMessage('Recovery unavailable: no other open market has a live tick stream.');
-              addLog('STOP · recovery unavailable; no other open market is ready.');
+              setErrorMessage('Recovery stopped: the losing contract did not provide an exit digit.');
+              addLog('STOP · recovery could not use the losing contract exit digit.');
+            } else if (!won && nextRecoveryPlan && settlementDigit !== null) {
+              sequencesRef.current.clear();
+              addLog(
+                `RECOVERY · same market ${nextRecoveryPlan.symbol} · ${nextRecoveryPlan.direction} ${nextRecoveryPlan.barrier} · exit digit ${settlementDigit}.`
+              );
+              void executeTradeRef.current(
+                {
+                  ...nextRecoveryPlan,
+                  triggerPercent: 0,
+                  setupKey: `${nextRecoveryPlan.symbol}:${nextRecoveryPlan.direction}:${nextRecoveryPlan.barrier}`,
+                },
+                settlementDigit
+              );
             } else if (botEnabledRef.current) {
               setStatus('SCANNING');
               sequencesRef.current.clear();
@@ -612,9 +568,19 @@ export function KingsbviiiTerminal({
         tradeInProgressRef.current = false;
         setTradeInProgress(false);
         if (!buyAccepted) {
-          setStatus(botEnabledRef.current ? 'SCANNING' : 'STOPPED');
           setErrorMessage(message);
-          addLog(`BUY rejected · digit ${entryDigit} · ${message}.`);
+          if (recoveryPlanRef.current) {
+            botEnabledRef.current = false;
+            setBotEnabled(false);
+            setStatus('STOPPED');
+            recoveryPlanRef.current = null;
+            setRecoveryPlan(null);
+            stopTickStreams();
+            addLog(`RECOVERY BUY rejected · digit ${entryDigit} · ${message}.`);
+          } else {
+            setStatus(botEnabledRef.current ? 'SCANNING' : 'STOPPED');
+            addLog(`BUY rejected · digit ${entryDigit} · ${message}.`);
+          }
         } else {
           botEnabledRef.current = false;
           setBotEnabled(false);
@@ -894,17 +860,17 @@ export function KingsbviiiTerminal({
           : 'Scanner stopped · start to scan'
         : displayedSetup
           ? recoveryPlan
-            ? `${displayedSetup.direction} ${displayedSetup.barrier} · recovery enters on digit ${displayedSetup.direction === 'OVER' ? 'below' : 'above'} ${displayedSetup.barrier}`
+            ? `${displayedSetup.direction} ${displayedSetup.barrier} · immediate recovery using exit digit on same market`
             : displayedSequence?.armed
-              ? `${displayedSetup.direction} ${displayedSetup.barrier} · trigger digit ${displayedSetup.triggerDigit} hit · confirmations ${displayedSequence.confirmations}/2`
-              : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for trigger digit ${displayedSetup.triggerDigit}`
+              ? `${displayedSetup.direction} ${displayedSetup.barrier} · opposite-side digit hit · confirmations ${displayedSequence.confirmations}/2`
+              : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for opposite-side digit`
           : setupEvaluation.hasTie
             ? 'Tied percentage signals · waiting for a unique setup'
             : scannerMarkets.some(
                   (symbol) => (historiesRef.current.get(symbol)?.length ?? 0) >= TICK_WINDOW
                 )
               ? 'Waiting for a unique percentage-qualified setup'
-              : 'Waiting for 1,000 ticks per market';
+              : 'Waiting for 100 ticks per market';
 
   return (
     <section className="mx-auto w-full max-w-7xl px-2 py-3 sm:px-4 sm:py-5">
@@ -929,7 +895,7 @@ export function KingsbviiiTerminal({
             <CardHeader className="space-y-1.5 p-4 pb-2 sm:p-5 sm:pb-3">
               <CardTitle className="text-base sm:text-lg">Last digit prediction</CardTitle>
               <p className="text-xs text-muted-foreground sm:text-sm">
-                Rolling 1,000-tick percentages; the bot scans all open supported markets.
+                Rolling 100-tick percentages; the bot scans all open supported markets.
               </p>
             </CardHeader>
             <CardContent className="space-y-3 p-4 pt-2 sm:p-5 sm:pt-3">
@@ -989,7 +955,7 @@ export function KingsbviiiTerminal({
                   </p>
                 </div>
                 <span className="shrink-0 rounded-full bg-muted px-2 py-1 text-[10px] font-medium text-muted-foreground">
-                  {percentageReady ? 'LIVE · 1,000 TICKS' : 'WARMING'}
+                  {percentageReady ? 'LIVE · 100 TICKS' : 'WARMING'}
                 </span>
               </div>
 
@@ -1168,7 +1134,7 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · OVER 2/3 and UNDER 7/6 · Standard and Jump: 1 tick ·
+              100-tick scan · OVER 2 and UNDER 7 · same-market recovery: OVER 3/UNDER 6 · Standard and Jump: 1 tick ·
               1-second Volatility: 2 ticks.
               TP/SL lock trading until manually restarted.
             </p>
