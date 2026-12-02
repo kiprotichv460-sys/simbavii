@@ -495,7 +495,8 @@ export function KingsbviiiTerminal({
               setRecoveryPlan(null);
               setCurrentStake(baseStakeRef.current);
             } else {
-              nextRecoveryPlan = getRecoveryPlan(setup.direction, setup.symbol);
+              nextRecoveryPlan =
+                recoveryPlanRef.current ?? getRecoveryPlan(setup.direction, setup.symbol);
               recoveryPlanRef.current = nextRecoveryPlan;
               const nextStake = Number((stake * martingaleRef.current).toFixed(2));
               currentStakeRef.current = nextStake;
