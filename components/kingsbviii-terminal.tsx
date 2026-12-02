@@ -11,7 +11,7 @@ import { useAppTranslations } from '@/components/custom/i18n-provider';
 import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 import { cn } from '@/lib/utils';
 
-const TICK_WINDOW = 100;
+const TICK_WINDOW = 1000;
 
 const KINGSBVIII_SYMBOLS = [
   'R_10',
@@ -870,7 +870,7 @@ export function KingsbviiiTerminal({
                   (symbol) => (historiesRef.current.get(symbol)?.length ?? 0) >= TICK_WINDOW
                 )
               ? 'Waiting for a unique percentage-qualified setup'
-              : 'Waiting for 100 ticks per market';
+              : 'Waiting for 1,000 ticks per market';
 
   return (
     <section className="mx-auto w-full max-w-7xl px-2 py-3 sm:px-4 sm:py-5">
@@ -895,7 +895,7 @@ export function KingsbviiiTerminal({
             <CardHeader className="space-y-1.5 p-4 pb-2 sm:p-5 sm:pb-3">
               <CardTitle className="text-base sm:text-lg">Last digit prediction</CardTitle>
               <p className="text-xs text-muted-foreground sm:text-sm">
-                Rolling 100-tick percentages; the bot scans all open supported markets.
+                Rolling 1,000-tick percentages, matching Trading; the bot scans all open supported markets.
               </p>
             </CardHeader>
             <CardContent className="space-y-3 p-4 pt-2 sm:p-5 sm:pt-3">
@@ -1134,7 +1134,7 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              100-tick scan · OVER 2 and UNDER 7 · same-market recovery: OVER 3/UNDER 6 · Standard and Jump: 1 tick ·
+              1,000-tick scan · OVER 2 and UNDER 7 · same-market recovery: OVER 3/UNDER 6 · Standard and Jump: 1 tick ·
               1-second Volatility: 2 ticks.
               TP/SL lock trading until manually restarted.
             </p>
