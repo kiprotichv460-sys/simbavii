@@ -145,7 +145,14 @@ function getDigitPercentages(history: DigitSample[]): number[] {
   );
 }
 
-function getRecoveryPlan(direction: Direction, symbol: KingsbviiiSymbol): RecoveryPlan {
+function getRecoveryPlan(
+  direction: Direction,
+  previousSymbol: KingsbviiiSymbol,
+  availableSymbols: Iterable<KingsbviiiSymbol>
+): RecoveryPlan | null {
+  const symbol = Array.from(availableSymbols).find((candidate) => candidate !== previousSymbol);
+  if (!symbol) return null;
+
   return direction === 'OVER'
     ? { symbol, direction: 'OVER', barrier: 3 }
     : { symbol, direction: 'UNDER', barrier: 6 };
@@ -442,18 +449,29 @@ export function KingsbviiiTerminal({
               won
             );
 
+            let nextRecoveryPlan: RecoveryPlan | null = null;
             if (won) {
               recoveryPlanRef.current = null;
               currentStakeRef.current = baseStakeRef.current;
               setRecoveryPlan(null);
               setCurrentStake(baseStakeRef.current);
             } else {
-              const nextPlan = getRecoveryPlan(setup.direction, setup.symbol);
-              recoveryPlanRef.current = nextPlan;
-              const nextStake = Number((stake * martingaleRef.current).toFixed(2));
-              currentStakeRef.current = nextStake;
-              setRecoveryPlan(nextPlan);
-              setCurrentStake(nextStake);
+              nextRecoveryPlan = getRecoveryPlan(
+                setup.direction,
+                setup.symbol,
+                readySymbolsRef.current
+              );
+              recoveryPlanRef.current = nextRecoveryPlan;
+              if (nextRecoveryPlan) {
+                const nextStake = Number((stake * martingaleRef.current).toFixed(2));
+                currentStakeRef.current = nextStake;
+                setRecoveryPlan(nextRecoveryPlan);
+                setCurrentStake(nextStake);
+              } else {
+                currentStakeRef.current = baseStakeRef.current;
+                setRecoveryPlan(null);
+                setCurrentStake(baseStakeRef.current);
+              }
             }
 
             tradeInProgressRef.current = false;
@@ -482,6 +500,13 @@ export function KingsbviiiTerminal({
               setCurrentStake(baseStakeRef.current);
               stopTickStreams();
               addLog(`SL · $${nextProfit.toFixed(2)} · locked.`);
+            } else if (!won && !nextRecoveryPlan) {
+              botEnabledRef.current = false;
+              setBotEnabled(false);
+              setStatus('STOPPED');
+              stopTickStreams();
+              setErrorMessage('Recovery unavailable: no other open market has a live tick stream.');
+              addLog('STOP · recovery unavailable; no other open market is ready.');
             } else if (botEnabledRef.current) {
               setStatus('SCANNING');
               sequencesRef.current.clear();
@@ -773,7 +798,7 @@ export function KingsbviiiTerminal({
   );
 
   const nextPlanLabel = recoveryPlan
-    ? `${recoveryPlan.direction} ${recoveryPlan.barrier} · ${recoveryPlan.symbol}`
+    ? `${recoveryPlan.direction} ${recoveryPlan.barrier} · ${recoveryPlan.symbol} (recovery)`
     : 'Auto scan';
   const liveScanStatus = isInitializing
     ? 'Connecting to all open supported markets'
