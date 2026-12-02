@@ -171,8 +171,8 @@ function getRecoveryPlan(
   symbol: KingsbviiiSymbol
 ): RecoveryPlan {
   return direction === 'OVER'
-    ? { symbol, direction: 'OVER', barrier: 3 }
-    : { symbol, direction: 'UNDER', barrier: 6 };
+    ? { symbol, direction: 'UNDER', barrier: 6 }
+    : { symbol, direction: 'OVER', barrier: 3 };
 }
 
 function isConfirmingDigit(direction: Direction, barrier: Setup['barrier'], digit: number): boolean {
