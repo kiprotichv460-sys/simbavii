@@ -304,6 +304,12 @@ export function KingsbviiiTerminal({
 
       for (const setup of setups) {
         if (setup.symbol !== symbol) continue;
+        if (recoveryPlanRef.current && isEntryTriggerDigit(setup, digit)) {
+          sequencesRef.current.delete(setup.setupKey);
+          void executeTradeRef.current(setup, digit);
+          return;
+        }
+
         const sequence = sequencesRef.current.get(setup.setupKey) ?? {
           armed: false,
           confirmations: 0,
@@ -778,7 +784,9 @@ export function KingsbviiiTerminal({
           ? 'TP/SL lock · manually reset to restart'
           : 'Scanner stopped · start to scan'
         : displayedSetup
-          ? displayedSequence?.armed
+          ? recoveryPlan
+            ? `${displayedSetup.direction} ${displayedSetup.barrier} · recovery enters on digit ${displayedSetup.direction === 'OVER' ? 'below' : 'above'} ${displayedSetup.barrier}`
+            : displayedSequence?.armed
             ? `${displayedSetup.direction} ${displayedSetup.barrier} · digit ${displayedSetup.direction === 'OVER' ? 'below' : 'above'} ${displayedSetup.barrier} hit · confirmations ${displayedSequence.confirmations}/2`
             : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for any digit ${displayedSetup.direction === 'OVER' ? 'below' : 'above'} ${displayedSetup.barrier}`
           : 'Waiting for 1,000 ticks per market';
