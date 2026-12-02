@@ -459,8 +459,6 @@ export function DigitsView({
           <KingsbviiiTerminal
             symbols={symbols}
             activeSymbol={activeSymbol}
-            digitStats={digitStats}
-            lastDigit={lastDigit}
             onSymbolChange={handleSymbolChange}
             onSymbolLockChange={setKingsbviiiSymbolLocked}
             symbolLockedByOtherMode={mwechecheSymbolLocked}
