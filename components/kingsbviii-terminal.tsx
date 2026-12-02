@@ -79,6 +79,8 @@ interface TickData {
 
 const STRATEGIES = [
   { direction: 'OVER', barrier: 2, triggerDigits: [0, 1, 2] },
+  { direction: 'OVER', barrier: 3, triggerDigits: [0, 1, 2, 3] },
+  { direction: 'UNDER', barrier: 6, triggerDigits: [6, 7, 8, 9] },
   { direction: 'UNDER', barrier: 7, triggerDigits: [7, 8, 9] },
 ] as const;
 
@@ -182,7 +184,12 @@ function isEntryTriggerDigit(setup: Setup, digit: number): boolean {
 }
 
 function getSettlementDigit(contract: Record<string, unknown>, pipSize: number): number | null {
-  for (const value of [contract.exit_tick_display_value, contract.exit_tick]) {
+  for (const value of [
+    contract.exit_tick_display_value,
+    contract.exit_tick,
+    contract.current_spot_display_value,
+    contract.current_spot,
+  ]) {
     if (typeof value !== 'number' && typeof value !== 'string') continue;
     if (typeof value === 'string' && value.trim() === '') continue;
     const quote = Number(value);
@@ -1134,7 +1141,7 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · OVER 2 and UNDER 7 · same-market recovery: OVER 3/UNDER 6 · Standard and Jump: 1 tick ·
+              1,000-tick scan · OVER 2/3 and UNDER 6/7 · trigger digits must be below 10% · Standard and Jump: 1 tick ·
               1-second Volatility: 2 ticks.
               TP/SL lock trading until manually restarted.
             </p>
