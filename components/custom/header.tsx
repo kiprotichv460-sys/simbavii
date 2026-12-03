@@ -37,6 +37,9 @@ interface HeaderProps {
   showAppName?: boolean;
   /** Optional controls rendered to the left of the login/logout button (e.g. a theme toggle). */
   actions?: React.ReactNode;
+  mirrorEnabled?: boolean;
+  onMirrorChange?: (enabled: boolean) => void;
+  mirrorDisabled?: boolean;
 }
 
 function AccountLabel({ type }: { type: 'demo' | 'real' }) {
@@ -253,6 +256,9 @@ export function Header({
   appName,
   showAppName,
   actions,
+  mirrorEnabled = false,
+  onMirrorChange,
+  mirrorDisabled = false,
 }: HeaderProps) {
   const { localize, locale } = useAppTranslations();
   const [logoError, setLogoError] = useState(false);
@@ -308,6 +314,43 @@ export function Header({
         )}
       </div>
       <div className="flex min-w-0 items-center gap-3">
+        {onMirrorChange && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={mirrorEnabled}
+            aria-label="Demo to Real"
+            disabled={mirrorDisabled}
+            onClick={() => onMirrorChange(!mirrorEnabled)}
+            className={cn(
+              'flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 sm:px-3',
+              mirrorEnabled
+                ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                : 'border-emerald-600/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+            )}
+          >
+            <span className="flex flex-col leading-tight">
+              <span className="text-[11px] font-bold sm:text-xs">Demo to Real</span>
+              <span className="text-[9px] font-semibold sm:text-[10px]">
+                {mirrorEnabled ? 'ON — Mirroring to Real' : 'OFF — Demo Only'}
+              </span>
+            </span>
+            <span
+              aria-hidden="true"
+              className={cn(
+                'relative h-5 w-9 rounded-full transition-colors',
+                mirrorEnabled ? 'bg-amber-500' : 'bg-emerald-600'
+              )}
+            >
+              <span
+                className={cn(
+                  'absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform',
+                  mirrorEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                )}
+              />
+            </span>
+          </button>
+        )}
         <div className="hidden lg:flex items-center gap-3 shrink-0">
           {actions}
           <LanguageSwitcher />

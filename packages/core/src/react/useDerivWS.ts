@@ -4,6 +4,8 @@ import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from '
 import { DerivWS } from '../ws';
 
 export interface UseDerivWSOptions {
+  /** Do not create a socket until an authenticated connection is needed. */
+  enabled?: boolean;
   /**
    * Optional WebSocket URL. When omitted, connects to the public WS.
    * Pass an authenticated OTP URL to upgrade to an authenticated session.
@@ -29,13 +31,14 @@ interface UseDerivWSReturn {
  * Hook to manage a DerivWS connection.
  *
  * Reconnect behaviour:
+ * - disabled: no WebSocket connection is created
  * - public → authenticated (url undefined → defined): full reconnect
  * - authenticated → public (url defined → undefined): full reconnect (logout)
  * - account switch (accountId changes): full reconnect
  * - OTP refresh (url changes, same accountId): updateUrl() only — live socket untouched
  */
 export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
-  const { url, accountId, refreshUrl } = options ?? {};
+  const { url, accountId, refreshUrl, enabled = true } = options ?? {};
 
   const wsRef = useRef<DerivWS | null>(null);
   const listenersRef = useRef(new Set<() => void>());
@@ -54,9 +57,21 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
   // Full reconnect key: changes when auth type changes OR when the account switches.
   // Stays stable when only the OTP URL string is refreshed for the same account.
   const isAuthenticated = url !== undefined;
-  const reconnectKey = isAuthenticated ? `auth:${accountId ?? 'unknown'}` : 'public';
+  const reconnectKey = !enabled
+    ? 'disabled'
+    : isAuthenticated
+      ? `auth:${accountId ?? 'unknown'}`
+      : 'public';
 
   useEffect(() => {
+    if (!enabled) {
+      wsRef.current = null;
+      setIsConnected(false);
+      setError(null);
+      listenersRef.current.forEach((listener) => listener());
+      return;
+    }
+
     let disposed = false;
 
     const instance = new DerivWS(
@@ -91,7 +106,7 @@ export function useDerivWS(options?: UseDerivWSOptions): UseDerivWSReturn {
       listeners.forEach((l) => l());
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reconnectKey]);
+  }, [enabled, reconnectKey]);
 
   // When the OTP URL changes for the same account (tab focus refresh), silently
   // update the URL on the existing instance — no reconnect, no flash.

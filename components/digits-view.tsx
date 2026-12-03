@@ -204,6 +204,7 @@ export function DigitsView({
   const [activeTab, setActiveTab] = useState<
     'trading' | 'mwecheche' | 'kingsbviii' | 'sharp-sniper' | 'm5fire'
   >('trading');
+  const [mirrorEnabled, setMirrorEnabled] = useState(false);
   const [mwechecheSymbolLocked, setMwechecheSymbolLocked] = useState(false);
   const [kingsbviiiSymbolLocked, setKingsbviiiSymbolLocked] = useState(false);
   const handleSymbolChange = useCallback(
@@ -273,6 +274,9 @@ export function DigitsView({
         appName={appName ?? 'Burnitor Trader'}
         showAppName={showAppName}
         actions={<ThemeToggle />}
+        mirrorEnabled={mirrorEnabled}
+        onMirrorChange={setMirrorEnabled}
+        mirrorDisabled={!!editMode}
       />
     );
   }, [
@@ -287,6 +291,8 @@ export function DigitsView({
     logoSrc,
     appName,
     showAppName,
+    mirrorEnabled,
+    editMode,
   ]);
 
   if (error) {
@@ -462,6 +468,8 @@ export function DigitsView({
             onSymbolChange={handleSymbolChange}
             onSymbolLockChange={setKingsbviiiSymbolLocked}
             symbolLockedByOtherMode={mwechecheSymbolLocked}
+            mirrorEnabled={mirrorEnabled}
+            onMirrorChange={setMirrorEnabled}
           />
         </div>
       )}

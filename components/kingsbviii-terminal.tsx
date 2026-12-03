@@ -1,7 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  getAuthInfo,
+  getWebSocketOTP,
+  refreshAccessToken,
+  useDerivWS,
+} from '@deriv/core';
 import type { ActiveSymbol, BuyResponse, ProposalResponse } from '@deriv/core';
+import { toast } from 'sonner';
 import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -227,21 +234,57 @@ export function KingsbviiiTerminal({
   onSymbolChange,
   onSymbolLockChange,
   symbolLockedByOtherMode = false,
+  mirrorEnabled,
+  onMirrorChange,
 }: {
   symbols: ActiveSymbol[];
   activeSymbol: ActiveSymbol | null;
   onSymbolChange: (symbol: string) => void;
   onSymbolLockChange: (locked: boolean) => void;
   symbolLockedByOtherMode?: boolean;
+  mirrorEnabled: boolean;
+  onMirrorChange: (enabled: boolean) => void;
 }) {
   const { ws, isConnected, auth } = useDerivWSContext();
   const { locale } = useAppTranslations();
+  const realAccountId =
+    auth.accounts.find((account) => account.account_type === 'real')?.account_id ?? null;
+  const realAccountCurrency =
+    auth.accounts.find((account) => account.account_type === 'real')?.currency ?? null;
+  const [realWsUrl, setRealWsUrl] = useState<string | undefined>();
+  const refreshRealWsUrl = useCallback(async () => {
+    if (!realAccountId) throw new Error('No Real account is available for mirroring.');
+    let authInfo = getAuthInfo();
+    if (!authInfo) throw new Error('Log in again before enabling Real mirroring.');
+    if (authInfo.expires_at && Date.now() / 1000 >= authInfo.expires_at) {
+      authInfo = await refreshAccessToken(
+        authInfo.refresh_token,
+        process.env.NEXT_PUBLIC_DERIV_APP_ID ?? ''
+      );
+    }
+    return getWebSocketOTP(
+      realAccountId,
+      authInfo,
+      process.env.NEXT_PUBLIC_DERIV_APP_ID ?? ''
+    );
+  }, [realAccountId]);
+  const {
+    ws: realWs,
+    isConnected: isRealConnected,
+    error: realConnectionError,
+  } = useDerivWS({
+    enabled: !!realWsUrl,
+    url: realWsUrl,
+    accountId: realAccountId ?? undefined,
+    refreshUrl: refreshRealWsUrl,
+  });
   const activeMarketSymbol = activeSymbol?.underlying_symbol ?? '';
   const percentageMarket = isKingsbviiiSymbol(activeMarketSymbol) ? activeMarketSymbol : null;
   const [baseStake, setBaseStake] = useState('1');
   const [takeProfit, setTakeProfit] = useState('10');
   const [stopLoss, setStopLoss] = useState('10');
   const [profit, setProfit] = useState(0);
+  const [mirrorProfit, setMirrorProfit] = useState(0);
   const [recoveryPlan, setRecoveryPlan] = useState<RecoveryPlan | null>(null);
   const [botEnabled, setBotEnabled] = useState(false);
   const [isInitializing, setIsInitializing] = useState(false);
@@ -249,9 +292,16 @@ export function KingsbviiiTerminal({
   const [tradeInProgress, setTradeInProgress] = useState(false);
   const [tradeLog, setTradeLog] = useState<TradeLogEntry[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [realContractsInFlight, setRealContractsInFlight] = useState(0);
 
   const botEnabledRef = useRef(false);
+  const mirrorEnabledRef = useRef(mirrorEnabled);
+  const realReadyRef = useRef(false);
+  const realWasConnectedRef = useRef(false);
+  const scanGenerationRef = useRef(0);
+  const stopBotRef = useRef<(message: string, lockRestart?: boolean) => void>(() => {});
   const tradeInProgressRef = useRef(false);
+  const pendingAccountSettlementsRef = useRef(0);
   const readyRef = useRef(false);
   const historiesRef = useRef<Map<KingsbviiiSymbol, DigitSample[]>>(new Map());
   const pendingSamplesRef = useRef<Map<KingsbviiiSymbol, DigitSample[]>>(new Map());
@@ -259,7 +309,9 @@ export function KingsbviiiTerminal({
   const lastTickRef = useRef<Map<KingsbviiiSymbol, { epoch: number; quote: number }>>(new Map());
   const subscriptionsRef = useRef<Array<() => Promise<void>>>([]);
   const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
+  const mirrorSettlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
   const profitRef = useRef(0);
+  const mirrorProfitRef = useRef(0);
   const baseStakeRef = useRef(1);
   const takeProfitRef = useRef(10);
   const stopLossRef = useRef(10);
@@ -270,6 +322,80 @@ export function KingsbviiiTerminal({
   const activeSetupKeyRef = useRef<string | null>(null);
   const autoRestartLockedRef = useRef(false);
   const logIdRef = useRef(0);
+  mirrorEnabledRef.current = mirrorEnabled;
+  realReadyRef.current = !!realWs && isRealConnected && !!realAccountCurrency;
+
+  useEffect(() => {
+    if (!mirrorEnabled) {
+      if (!auth.wsUrl) setRealWsUrl(undefined);
+      return;
+    }
+    if (auth.activeAccount?.account_type !== 'demo') {
+      const message = 'Switch to a Demo account before enabling Demo-to-Real mirroring.';
+      setErrorMessage(message);
+      toast.error(message);
+      if (botEnabledRef.current) {
+        stopBotRef.current('STOP · Demo source account is no longer active.', true);
+      }
+      onMirrorChange(false);
+      return;
+    }
+    if (!realAccountId) {
+      const message = 'No Real account is available for mirroring.';
+      setErrorMessage(message);
+      toast.error(message);
+      if (botEnabledRef.current) {
+        stopBotRef.current('STOP · Real account is unavailable for mirroring.', true);
+      }
+      onMirrorChange(false);
+      return;
+    }
+    if (realWsUrl) return;
+
+    let cancelled = false;
+    setErrorMessage(null);
+    refreshRealWsUrl()
+      .then((url) => {
+        if (!cancelled) setRealWsUrl(url);
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        const message = getErrorMessage(cause);
+        setErrorMessage(`Real account connection failed: ${message}`);
+        toast.error('Real account connection failed', { description: message });
+        if (botEnabledRef.current) {
+          stopBotRef.current(
+            'STOP · Real account connection failed; no further trades will be placed.',
+            true
+          );
+        }
+        onMirrorChange(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    auth.activeAccount?.account_type,
+    mirrorEnabled,
+    onMirrorChange,
+    realAccountId,
+    realWsUrl,
+    refreshRealWsUrl,
+    auth.wsUrl,
+  ]);
+
+  useEffect(() => {
+    if ((!mirrorEnabled && realContractsInFlight === 0) || !realConnectionError) return;
+    setErrorMessage(`Real account connection failed: ${realConnectionError}`);
+    toast.error('Real account connection failed', { description: realConnectionError });
+    if (botEnabledRef.current) {
+      stopBotRef.current(
+        'STOP · Real account connection failed; no further trades will be placed.',
+        true
+      );
+    }
+    if (mirrorEnabled) onMirrorChange(false);
+  }, [mirrorEnabled, onMirrorChange, realConnectionError, realContractsInFlight]);
 
   const supportedMarkets = useMemo(
     () =>
@@ -335,9 +461,47 @@ export function KingsbviiiTerminal({
     }
   }, []);
 
+  const stopBot = useCallback(
+    (message: string, lockRestart = false) => {
+      botEnabledRef.current = false;
+      setBotEnabled(false);
+      setStatus('STOPPED');
+      autoRestartLockedRef.current = lockRestart;
+      recoveryPlanRef.current = null;
+      setRecoveryPlan(null);
+      sequencesRef.current.clear();
+      stopTickStreams();
+      if (message) addLog(message);
+    },
+    [addLog, stopTickStreams]
+  );
+  stopBotRef.current = stopBot;
+
+  useEffect(() => {
+    if (!mirrorEnabled && realContractsInFlight === 0) {
+      realWasConnectedRef.current = false;
+      return;
+    }
+    if (isRealConnected) {
+      realWasConnectedRef.current = true;
+      return;
+    }
+    if (!realWasConnectedRef.current) return;
+
+    realWasConnectedRef.current = false;
+    setErrorMessage('Real account connection was lost while mirroring.');
+    stopBot('STOP · Real account connection lost; no further trades will be placed.', true);
+    if (mirrorEnabled) onMirrorChange(false);
+  }, [isRealConnected, mirrorEnabled, onMirrorChange, realContractsInFlight, stopBot]);
+
   const processTick = useCallback(
     (symbol: KingsbviiiSymbol, digit: number) => {
-      if (!botEnabledRef.current || !readyRef.current || tradeInProgressRef.current) return;
+      if (
+        !botEnabledRef.current ||
+        !readyRef.current ||
+        tradeInProgressRef.current ||
+        (mirrorEnabledRef.current && !realReadyRef.current)
+      ) return;
       marketTickCountsRef.current.set(
         symbol,
         (marketTickCountsRef.current.get(symbol) ?? 0) + 1
@@ -422,7 +586,18 @@ export function KingsbviiiTerminal({
 
   const executeTrade = useCallback(
     async (setup: Setup, entryDigit: number) => {
-      if (!ws || !auth.activeAccount || tradeInProgressRef.current || !botEnabledRef.current) return;
+      if (
+        !ws ||
+        !auth.activeAccount ||
+        auth.activeAccount.account_type !== 'demo' ||
+        tradeInProgressRef.current ||
+        !botEnabledRef.current
+      ) return;
+      const mirrorTrade = mirrorEnabledRef.current;
+      if (
+        mirrorTrade &&
+        (!realWs || !isRealConnected || !realAccountCurrency)
+      ) return;
       tradeInProgressRef.current = true;
       setTradeInProgress(true);
       setStatus('TRADING');
@@ -438,14 +613,23 @@ export function KingsbviiiTerminal({
         `BUY ${setup.direction} ${setup.barrier} · ${entryDigit} · ${setup.symbol} · $${stake.toFixed(2)}${recovery ? ' · recovery' : ''}.`
       );
       let buyAccepted = false;
+      let demoMonitorStarted = false;
+      let mirrorBuyAccepted = false;
 
-      try {
-        const proposalResponse = await ws.send<ProposalResponse>({
+      const placeOrder = async (
+        targetWs: NonNullable<typeof ws>,
+        currency: string,
+        isMirror: boolean
+      ) => {
+        if (isMirror && (!mirrorEnabledRef.current || !botEnabledRef.current)) {
+          throw new Error('Mirroring or the scanner was stopped before the Real order.');
+        }
+        const proposalResponse = await targetWs.send<ProposalResponse>({
           proposal: 1,
           amount: stake,
           basis: 'stake',
           contract_type: contractType,
-          currency: auth.activeAccount.currency,
+          currency,
           duration: isOneSecondSymbol(setup.symbol) ? 2 : 1,
           duration_unit: 't',
           underlying_symbol: setup.symbol,
@@ -455,14 +639,48 @@ export function KingsbviiiTerminal({
         if (!proposal?.id || !Number.isFinite(proposal.ask_price)) {
           throw new Error('Deriv did not return a valid proposal for the purchase.');
         }
-
-        const buyResponse = await ws.send<BuyResponse>({
+        if (isMirror && (!mirrorEnabledRef.current || !botEnabledRef.current)) {
+          throw new Error('Mirroring or the scanner was stopped before the Real order.');
+        }
+        const buyResponse = await targetWs.send<BuyResponse>({
           buy: proposal.id,
           price: String(proposal.ask_price),
         });
         const contractId = buyResponse.buy?.contract_id;
         if (!contractId) throw new Error('Deriv did not return a contract ID for the purchase.');
+        return contractId;
+      };
+
+      try {
+        const contractId = await placeOrder(ws, auth.activeAccount.currency, false);
         buyAccepted = true;
+
+        let realContractId: number | null = null;
+        let mirrorOrderError: string | null = null;
+        if (mirrorTrade && mirrorEnabledRef.current && botEnabledRef.current) {
+          if (!realWs || !realAccountCurrency || !isRealConnected) {
+            mirrorOrderError = 'Real account connection is not ready for the mirrored order.';
+          } else {
+            try {
+              realContractId = await placeOrder(realWs, realAccountCurrency, true);
+              mirrorBuyAccepted = true;
+              setRealContractsInFlight((count) => count + 1);
+            } catch (cause) {
+              mirrorOrderError = getErrorMessage(cause);
+            }
+          }
+        }
+        pendingAccountSettlementsRef.current = realContractId ? 2 : 1;
+        const finishAccountSettlement = () => {
+          pendingAccountSettlementsRef.current = Math.max(
+            0,
+            pendingAccountSettlementsRef.current - 1
+          );
+          if (pendingAccountSettlementsRef.current === 0) {
+            tradeInProgressRef.current = false;
+            setTradeInProgress(false);
+          }
+        };
 
         let settled = false;
         let unsubscribeContract: (() => Promise<void>) | null = null;
@@ -485,15 +703,9 @@ export function KingsbviiiTerminal({
                 ? Number(profitValue)
                 : Number.NaN;
             if (!Number.isFinite(result)) {
-              tradeInProgressRef.current = false;
-              setTradeInProgress(false);
-              autoRestartLockedRef.current = true;
-              botEnabledRef.current = false;
-              setBotEnabled(false);
-              setStatus('STOPPED');
-              stopTickStreams();
+              finishAccountSettlement();
               setErrorMessage('Deriv settlement did not include a valid profit/loss amount.');
-              addLog(`STOP · digit ${entryDigit} · settlement P/L unavailable.`);
+              stopBot(`STOP · digit ${entryDigit} · settlement P/L unavailable.`);
               return;
             }
 
@@ -511,45 +723,29 @@ export function KingsbviiiTerminal({
             if (won) {
               recoveryPlanRef.current = null;
               setRecoveryPlan(null);
-            } else {
+            } else if (botEnabledRef.current) {
               nextRecoveryPlan =
                 recoveryPlanRef.current ?? getRecoveryPlan(setup.direction, setup.symbol);
               recoveryPlanRef.current = nextRecoveryPlan;
               setRecoveryPlan(nextRecoveryPlan);
             }
 
-            tradeInProgressRef.current = false;
-            setTradeInProgress(false);
             const target = takeProfitRef.current;
             const limit = stopLossRef.current;
             if (target > 0 && nextProfit >= target) {
-              autoRestartLockedRef.current = true;
-              botEnabledRef.current = false;
-              setBotEnabled(false);
-              setStatus('STOPPED');
-              recoveryPlanRef.current = null;
-              setRecoveryPlan(null);
-              stopTickStreams();
-              addLog(`TP · +$${nextProfit.toFixed(2)} · locked.`);
+              stopBot(`TP · Demo +$${nextProfit.toFixed(2)} · locked.`, true);
             } else if (limit > 0 && nextProfit <= -limit) {
-              autoRestartLockedRef.current = true;
-              botEnabledRef.current = false;
-              setBotEnabled(false);
-              setStatus('STOPPED');
-              recoveryPlanRef.current = null;
-              setRecoveryPlan(null);
-              stopTickStreams();
-              addLog(`SL · $${nextProfit.toFixed(2)} · locked.`);
-            } else if (!won && nextRecoveryPlan) {
+              stopBot(`SL · Demo $${nextProfit.toFixed(2)} · locked.`, true);
+            } else if (botEnabledRef.current && !won && nextRecoveryPlan) {
               sequencesRef.current.clear();
-              setStatus('SCANNING');
               addLog(
                 `RECOVERY SCAN · ${nextRecoveryPlan.direction} ${nextRecoveryPlan.barrier} · stake $${baseStakeRef.current.toFixed(2)}.`
               );
-            } else if (botEnabledRef.current) {
-              setStatus('SCANNING');
+            } else if (won) {
               sequencesRef.current.clear();
             }
+            finishAccountSettlement();
+            if (botEnabledRef.current && !tradeInProgressRef.current) setStatus('SCANNING');
 
             if (unsubscribeContract) {
               void unsubscribeContract().catch((error: unknown) => {
@@ -561,45 +757,137 @@ export function KingsbviiiTerminal({
         );
         unsubscribeContract = subscription.unsubscribe;
         settlementUnsubscribeRef.current = subscription.unsubscribe;
+        demoMonitorStarted = true;
         if (settled) {
           await subscription.unsubscribe();
           settlementUnsubscribeRef.current = null;
         }
+
+        if (realContractId && realWs) {
+          let realSettled = false;
+          let unsubscribeRealContract: (() => Promise<void>) | null = null;
+          const realSubscription = await realWs.subscribe(
+            { proposal_open_contract: 1, contract_id: realContractId },
+            (data) => {
+              if (realSettled || !isRecord(data.proposal_open_contract)) return;
+              const contract = data.proposal_open_contract;
+              const closed =
+                contract.is_sold === 1 ||
+                contract.is_expired === 1 ||
+                (typeof contract.status === 'string' && contract.status !== 'open');
+              if (!closed) return;
+              realSettled = true;
+
+              const profitValue = contract.profit;
+              const result =
+                typeof profitValue === 'number' ||
+                (typeof profitValue === 'string' && profitValue.trim() !== '')
+                  ? Number(profitValue)
+                  : Number.NaN;
+              if (!Number.isFinite(result)) {
+                setErrorMessage('Real settlement did not include a valid profit/loss amount.');
+                stopBot('STOP · Real settlement P/L unavailable.', true);
+              } else {
+                const nextProfit = mirrorProfitRef.current + result;
+                mirrorProfitRef.current = nextProfit;
+                setMirrorProfit(nextProfit);
+                addLog(
+                  `REAL ${result > 0 ? 'WIN' : 'LOSS'} · ${setup.direction} ${setup.barrier} · ${result >= 0 ? '+' : ''}$${result.toFixed(2)} · total ${nextProfit >= 0 ? '+' : ''}$${nextProfit.toFixed(2)}.`
+                );
+                if (takeProfitRef.current > 0 && nextProfit >= takeProfitRef.current) {
+                  stopBot(`TP · Real +$${nextProfit.toFixed(2)} · locked.`, true);
+                } else if (stopLossRef.current > 0 && nextProfit <= -stopLossRef.current) {
+                  stopBot(`SL · Real $${nextProfit.toFixed(2)} · locked.`, true);
+                }
+              }
+              finishAccountSettlement();
+              setRealContractsInFlight((count) => Math.max(0, count - 1));
+              if (botEnabledRef.current && !tradeInProgressRef.current) setStatus('SCANNING');
+
+              if (unsubscribeRealContract) {
+                void unsubscribeRealContract().catch((error: unknown) => {
+                  setErrorMessage(`Real contract stream close failed: ${getErrorMessage(error)}`);
+                });
+                mirrorSettlementUnsubscribeRef.current = null;
+              }
+            }
+          );
+          unsubscribeRealContract = realSubscription.unsubscribe;
+          mirrorSettlementUnsubscribeRef.current = realSubscription.unsubscribe;
+          if (realSettled) {
+            await realSubscription.unsubscribe();
+            mirrorSettlementUnsubscribeRef.current = null;
+          }
+        }
+        if (mirrorOrderError && mirrorEnabledRef.current && botEnabledRef.current) {
+          setErrorMessage(`Demo order was placed but the Real mirror failed: ${mirrorOrderError}`);
+          stopBot('STOP · Real mirror failed; no further trades will be placed.', true);
+        } else if (mirrorOrderError) {
+          addLog('Scanner or mirroring stopped before the Real order.');
+        }
       } catch (error) {
         const message = getErrorMessage(error);
-        tradeInProgressRef.current = false;
-        setTradeInProgress(false);
-        if (!buyAccepted) {
+        if (!buyAccepted && !mirrorBuyAccepted) {
+          pendingAccountSettlementsRef.current = 0;
+          tradeInProgressRef.current = false;
+          setTradeInProgress(false);
+        }
+        if (mirrorBuyAccepted) {
+          setErrorMessage(`Real contract was purchased but settlement monitoring failed: ${message}`);
+          stopBot('STOP · Real settlement monitoring failed.', true);
+        } else if (
+          demoMonitorStarted &&
+          mirrorTrade &&
+          mirrorEnabledRef.current &&
+          botEnabledRef.current
+        ) {
+          setErrorMessage(`Demo order was placed but the Real mirror failed: ${message}`);
+          stopBot('STOP · Real mirror failed; no further trades will be placed.', true);
+        } else if (demoMonitorStarted && mirrorTrade) {
+          setStatus(botEnabledRef.current ? 'SCANNING' : 'STOPPED');
+          addLog(
+            botEnabledRef.current
+              ? 'Mirroring disabled before the Real order; Demo trade continues.'
+              : 'Scanner stopped before the Real order.'
+          );
+        } else if (!buyAccepted) {
           setErrorMessage(message);
           if (recoveryPlanRef.current) {
-            botEnabledRef.current = false;
-            setBotEnabled(false);
-            setStatus('STOPPED');
-            recoveryPlanRef.current = null;
-            setRecoveryPlan(null);
-            stopTickStreams();
-            addLog(`RECOVERY BUY rejected · digit ${entryDigit} · ${message}.`);
+            stopBot(`RECOVERY BUY rejected · digit ${entryDigit} · ${message}.`);
           } else {
             setStatus(botEnabledRef.current ? 'SCANNING' : 'STOPPED');
             addLog(`BUY rejected · digit ${entryDigit} · ${message}.`);
           }
         } else {
-          botEnabledRef.current = false;
-          setBotEnabled(false);
-          setStatus('STOPPED');
-          stopTickStreams();
           setErrorMessage(`Contract was purchased but settlement monitoring failed: ${message}`);
-          addLog('STOP · purchased contract settlement monitoring failed.');
+          stopBot('STOP · purchased contract settlement monitoring failed.', true);
         }
       }
     },
-    [addLog, auth.activeAccount, stopTickStreams, supportedMarkets, ws]
+    [
+      addLog,
+      auth.activeAccount,
+      isRealConnected,
+      realAccountCurrency,
+      realWs,
+      stopBot,
+      supportedMarkets,
+      ws,
+    ]
   );
   executeTradeRef.current = executeTrade;
 
   const startScanning = useCallback(async () => {
     if (!ws || !isConnected || !auth.wsUrl || !auth.activeAccount) {
       setErrorMessage('Connect and log in to your Deriv account before starting kingsbviii.');
+      return;
+    }
+    if (auth.activeAccount.account_type !== 'demo') {
+      setErrorMessage('Select a Demo account; this scanner never places its primary trades on Real.');
+      return;
+    }
+    if (mirrorEnabledRef.current && (!realAccountId || !realReadyRef.current)) {
+      setErrorMessage('Wait for the Real account connection before starting mirrored trading.');
       return;
     }
     const stake = Number(baseStake);
@@ -621,9 +909,12 @@ export function KingsbviiiTerminal({
       return;
     }
 
+    const scanGeneration = ++scanGenerationRef.current;
     autoRestartLockedRef.current = false;
     profitRef.current = 0;
+    mirrorProfitRef.current = 0;
     setProfit(0);
+    setMirrorProfit(0);
     baseStakeRef.current = stake;
     takeProfitRef.current = target;
     stopLossRef.current = limit;
@@ -691,6 +982,10 @@ export function KingsbviiiTerminal({
           setMarketDataVersion((version) => version + 1);
           processTick(symbol, sample.digit);
         });
+        if (scanGeneration !== scanGenerationRef.current || !botEnabledRef.current) {
+          await subscription.unsubscribe();
+          return { symbol, historyError: null };
+        }
         subscriptionsRef.current.push(subscription.unsubscribe);
 
         let initialSamples: DigitSample[] = [];
@@ -746,6 +1041,10 @@ export function KingsbviiiTerminal({
       })
     );
 
+    if (scanGeneration !== scanGenerationRef.current || !botEnabledRef.current) {
+      setIsInitializing(false);
+      return;
+    }
     const initialized = results.filter(
       (result): result is PromiseFulfilledResult<{
         symbol: KingsbviiiSymbol;
@@ -797,6 +1096,7 @@ export function KingsbviiiTerminal({
     isConnected,
     isInitializing,
     processTick,
+    realAccountId,
     stopLoss,
     stopTickStreams,
     supportedMarkets,
@@ -805,14 +1105,15 @@ export function KingsbviiiTerminal({
   ]);
 
   const stopScanning = useCallback(() => {
-    if (tradeInProgressRef.current || isInitializing) return;
+    scanGenerationRef.current += 1;
     botEnabledRef.current = false;
     setBotEnabled(false);
+    setIsInitializing(false);
     setStatus('STOPPED');
     sequencesRef.current.clear();
     stopTickStreams();
     addLog('Scanner stopped.');
-  }, [addLog, isInitializing, stopTickStreams]);
+  }, [addLog, stopTickStreams]);
 
   useEffect(() => {
     onSymbolLockChange(botEnabled || tradeInProgress);
@@ -821,6 +1122,7 @@ export function KingsbviiiTerminal({
 
   useEffect(
     () => () => {
+      scanGenerationRef.current += 1;
       botEnabledRef.current = false;
       readyRef.current = false;
       lastTickRef.current.clear();
@@ -834,6 +1136,12 @@ export function KingsbviiiTerminal({
       if (unsubscribe) {
         void unsubscribe().catch((error: unknown) => {
           console.error(`kingsbviii contract stream close failed: ${getErrorMessage(error)}`);
+        });
+      }
+      const unsubscribeMirror = mirrorSettlementUnsubscribeRef.current;
+      if (unsubscribeMirror) {
+        void unsubscribeMirror().catch((error: unknown) => {
+          console.error(`kingsbviii Real contract stream close failed: ${getErrorMessage(error)}`);
         });
       }
     },
@@ -948,7 +1256,7 @@ export function KingsbviiiTerminal({
                   </p>
                 </div>
                 <span className="shrink-0 rounded-full bg-muted px-2 py-1 text-[10px] font-medium text-muted-foreground">
-                  {percentageReady ? 'LIVE · 100 TICKS' : 'WARMING'}
+                  {percentageReady ? 'LIVE · 1,000 TICKS' : 'WARMING'}
                 </span>
               </div>
 
@@ -994,6 +1302,14 @@ export function KingsbviiiTerminal({
               >
                 {profit >= 0 ? '+' : ''}{profit.toFixed(2)} {accountCurrency}
               </span>
+              {mirrorEnabled && (
+                <span
+                  className={`text-xs font-semibold tabular-nums sm:text-sm ${mirrorProfit >= 0 ? 'text-amber-400' : 'text-red-400'}`}
+                  aria-label="Real account profit and loss"
+                >
+                  Real {mirrorProfit >= 0 ? '+' : ''}{mirrorProfit.toFixed(2)} {realAccountCurrency}
+                </span>
+              )}
             </CardHeader>
             <CardContent className="p-4 pt-0 sm:p-5 sm:pt-0">
               <div className="h-36 space-y-1.5 overflow-y-auto rounded-lg bg-background p-2.5 sm:h-44" aria-live="polite">
@@ -1093,16 +1409,21 @@ export function KingsbviiiTerminal({
                 variant="destructive"
                 className="h-10 w-full text-sm"
                 onClick={stopScanning}
-                disabled={tradeInProgress || isInitializing}
               >
-                {isInitializing ? 'Connecting feeds…' : tradeInProgress ? 'Trade settling…' : 'Stop scanner'}
+                Stop scanner
               </Button>
             ) : (
               <Button
                 type="button"
                 className="h-10 w-full text-sm"
                 onClick={() => void startScanning()}
-                disabled={!isConnected || !auth.wsUrl || symbolLockedByOtherMode}
+                disabled={
+                  !isConnected ||
+                  !auth.wsUrl ||
+                  symbolLockedByOtherMode ||
+                  tradeInProgress ||
+                  isInitializing
+                }
               >
                 {autoRestartLockedRef.current
                   ? 'Manually reset & start'
