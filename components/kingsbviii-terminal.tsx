@@ -107,6 +107,11 @@ function isOneSecondSymbol(symbol: KingsbviiiSymbol): boolean {
   return symbol.startsWith('1HZ');
 }
 
+function getTradeDuration(symbol: KingsbviiiSymbol, recovery: boolean): number {
+  if (recovery) return isOneSecondSymbol(symbol) ? 1 : 3;
+  return isOneSecondSymbol(symbol) ? 2 : 1;
+}
+
 function getDigitCounts(digits: number[]): number[] {
   const counts = Array.from({ length: 10 }, () => 0);
   for (const digit of digits) counts[digit] += 1;
@@ -619,7 +624,7 @@ export function KingsbviiiTerminal({
           basis: 'stake',
           contract_type: contractType,
           currency,
-          duration: isOneSecondSymbol(setup.symbol) ? 2 : 1,
+          duration: getTradeDuration(setup.symbol, recovery),
           duration_unit: 't',
           underlying_symbol: setup.symbol,
           barrier: String(setup.barrier),
@@ -1428,7 +1433,7 @@ export function KingsbviiiTerminal({
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
               1,000-tick scan · OVER 2/3 and UNDER 6/7 · trigger digits must be below 10% · Standard and Jump: 1 tick ·
-              1-second Volatility: 2 ticks.
+              1-second Volatility: 2 ticks · Recovery: 1 tick for 1-second Volatility, 3 ticks for other markets (including Jump and Constant Volatility).
               TP/SL lock trading until manually restarted.
             </p>
           </CardContent>
