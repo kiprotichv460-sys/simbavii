@@ -729,10 +729,12 @@ export function KingsbviiiTerminal({
               recoveryPlanRef.current = null;
               setRecoveryPlan(null);
             } else if (botEnabledRef.current) {
-              nextRecoveryPlan =
-                recoveryPlanRef.current
-                  ? { ...recoveryPlanRef.current, entryDigit: settlementDigit }
-                  : getRecoveryPlan(setup.direction, setup.symbol, settlementDigit);
+              const oppositeDirection = setup.direction === 'OVER' ? 'UNDER' : 'OVER';
+              nextRecoveryPlan = getRecoveryPlan(
+                oppositeDirection,
+                setup.symbol,
+                settlementDigit
+              );
               recoveryPlanRef.current = nextRecoveryPlan;
               setRecoveryPlan(nextRecoveryPlan);
             }
