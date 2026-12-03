@@ -12,6 +12,7 @@ import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 import { cn } from '@/lib/utils';
 
 const TICK_WINDOW = 1000;
+const RECOVERY_MAX_PERCENT = 10.4;
 
 const KINGSBVIII_SYMBOLS = [
   'R_10',
@@ -111,17 +112,34 @@ function evaluateSetups(
   symbols: KingsbviiiSymbol[],
   recoveryPlan: RecoveryPlan | null,
   blockedUntil: Map<string, number>,
-  marketTickCounts: Map<KingsbviiiSymbol, number>
+  marketTickCounts: Map<KingsbviiiSymbol, number>,
+  preferredSymbol?: KingsbviiiSymbol
 ): { setup: Setup | null; hasTie: boolean } {
   const candidates: Setup[] = [];
 
   if (recoveryPlan) {
-    return {
-      setup: {
+    const recoveryDigits = recoveryPlan.direction === 'OVER' ? [0, 1, 2, 3] : [6, 7, 8, 9];
+    for (const symbol of symbols) {
+      const history = histories.get(symbol) ?? [];
+      if (history.length < TICK_WINDOW) continue;
+
+      const counts = getDigitCounts(history.slice(-TICK_WINDOW).map(({ digit }) => digit));
+      if (
+        recoveryDigits.some((digit) => counts[digit] / TICK_WINDOW * 100 >= RECOVERY_MAX_PERCENT)
+      ) {
+        continue;
+      }
+
+      candidates.push({
         ...recoveryPlan,
-        triggerPercent: 0,
-        setupKey: `${recoveryPlan.symbol}:${recoveryPlan.direction}:${recoveryPlan.barrier}`,
-      },
+        symbol,
+        triggerPercent: Math.max(...recoveryDigits.map((digit) => counts[digit])) / TICK_WINDOW * 100,
+        setupKey: `${symbol}:${recoveryPlan.direction}:${recoveryPlan.barrier}`,
+      });
+    }
+
+    return {
+      setup: candidates.find(({ symbol }) => symbol === preferredSymbol) ?? candidates[0] ?? null,
       hasTie: false,
     };
   }
@@ -332,7 +350,8 @@ export function KingsbviiiTerminal({
         scannerMarkets,
         recoveryPlanRef.current,
         blockedUntilRef.current,
-        marketTickCountsRef.current
+        marketTickCountsRef.current,
+        symbol
       );
       const setup = evaluation.setup;
       if (activeSetupKeyRef.current !== (setup?.setupKey ?? null)) {
@@ -340,7 +359,10 @@ export function KingsbviiiTerminal({
         activeSetupKeyRef.current = setup?.setupKey ?? null;
       }
       if (!setup || setup.symbol !== symbol) return;
-      if (recoveryPlanRef.current) return;
+      if (recoveryPlanRef.current) {
+        void executeTradeRef.current(setup, digit);
+        return;
+      }
 
       const sequence = sequencesRef.current.get(setup.setupKey) ?? {
         armed: false,
@@ -530,27 +552,11 @@ export function KingsbviiiTerminal({
               setCurrentStake(baseStakeRef.current);
               stopTickStreams();
               addLog(`SL · $${nextProfit.toFixed(2)} · locked.`);
-            } else if (!won && nextRecoveryPlan && settlementDigit === null) {
-              botEnabledRef.current = false;
-              setBotEnabled(false);
-              setStatus('STOPPED');
-              recoveryPlanRef.current = null;
-              setRecoveryPlan(null);
-              stopTickStreams();
-              setErrorMessage('Recovery stopped: the losing contract did not provide an exit digit.');
-              addLog('STOP · recovery could not use the losing contract exit digit.');
-            } else if (!won && nextRecoveryPlan && settlementDigit !== null) {
+            } else if (!won && nextRecoveryPlan) {
               sequencesRef.current.clear();
+              setStatus('SCANNING');
               addLog(
-                `RECOVERY · same market ${nextRecoveryPlan.symbol} · ${nextRecoveryPlan.direction} ${nextRecoveryPlan.barrier} · exit digit ${settlementDigit}.`
-              );
-              void executeTradeRef.current(
-                {
-                  ...nextRecoveryPlan,
-                  triggerPercent: 0,
-                  setupKey: `${nextRecoveryPlan.symbol}:${nextRecoveryPlan.direction}:${nextRecoveryPlan.barrier}`,
-                },
-                settlementDigit
+                `RECOVERY SCAN · ${nextRecoveryPlan.direction} ${nextRecoveryPlan.barrier} · stake $${currentStakeRef.current.toFixed(2)}.`
               );
             } else if (botEnabledRef.current) {
               setStatus('SCANNING');
