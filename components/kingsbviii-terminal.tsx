@@ -19,6 +19,7 @@ import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 import { cn } from '@/lib/utils';
 
 const TICK_WINDOW = 1000;
+const MAX_TRIGGER_PERCENT = 10.4;
 const KINGSBVIII_SYMBOLS = [
   'R_10',
   'R_15',
@@ -149,11 +150,26 @@ function evaluateSetups(
     const history = histories.get(symbol) ?? [];
     for (const strategy of STRATEGIES) {
       const setupKey = `${symbol}:${strategy.direction}:${strategy.barrier}`;
-      if (history.length < TICK_WINDOW) continue;
+      if (history.length < TICK_WINDOW + 1) continue;
 
-      const counts = getDigitCounts(history.slice(-TICK_WINDOW).map(({ digit }) => digit));
+      const currentCounts = getDigitCounts(
+        history.slice(-TICK_WINDOW).map(({ digit }) => digit)
+      );
+      const previousCounts = getDigitCounts(
+        history.slice(-(TICK_WINDOW + 1), -1).map(({ digit }) => digit)
+      );
       const triggerDigits: readonly number[] = strategy.triggerDigits;
-      if (triggerDigits.some((digit) => counts[digit] / TICK_WINDOW >= 0.1)) continue;
+      if (
+        triggerDigits.some(
+          (digit) => (currentCounts[digit] / TICK_WINDOW) * 100 >= MAX_TRIGGER_PERCENT
+        )
+      ) {
+        continue;
+      }
+
+      const triggerPercent =
+        (Math.max(...triggerDigits.map((digit) => currentCounts[digit])) / TICK_WINDOW) * 100;
+      if (triggerDigits.some((digit) => currentCounts[digit] > previousCounts[digit])) continue;
 
       if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) continue;
 
@@ -161,8 +177,7 @@ function evaluateSetups(
         symbol,
         direction: strategy.direction,
         barrier: strategy.barrier,
-        triggerPercent:
-          (Math.max(...triggerDigits.map((digit) => counts[digit])) / TICK_WINDOW) * 100,
+        triggerPercent,
         setupKey,
       });
     }
@@ -973,7 +988,7 @@ export function KingsbviiiTerminal({
           lastTickRef.current.set(symbol, { epoch: sample.epoch, quote: sample.quote });
           const history = historiesRef.current.get(symbol) ?? [];
           history.push(sample);
-          if (history.length > TICK_WINDOW) history.shift();
+          if (history.length > TICK_WINDOW + 1) history.shift();
           historiesRef.current.set(symbol, history);
           setMarketDataVersion((version) => version + 1);
           processTick(symbol, sample.digit);
@@ -1432,7 +1447,7 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · OVER 2/3 and UNDER 6/7 · trigger digits must be below 10% · Standard and Jump: 1 tick ·
+              1,000-tick scan · OVER 2/3 and UNDER 6/7 · trigger digits must be below 10.4% and non-increasing · Standard and Jump: 1 tick ·
               1-second Volatility: 2 ticks · Recovery: 1 tick for 1-second Volatility, 3 ticks for other markets (including Jump and Constant Volatility).
               TP/SL lock trading until manually restarted.
             </p>
