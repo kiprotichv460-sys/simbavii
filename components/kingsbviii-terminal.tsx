@@ -287,6 +287,7 @@ export function KingsbviiiTerminal({
   const baseStakeRef = useRef(1);
   const takeProfitRef = useRef(10);
   const stopLossRef = useRef(10);
+  const pendingRunRef = useRef<{ setup: Setup; entryDigit: number } | null>(null);
   const sequencesRef = useRef<Map<string, SetupSequence>>(new Map());
   const blockedUntilRef = useRef<Map<string, number>>(new Map());
   const marketTickCountsRef = useRef<Map<KingsbviiiSymbol, number>>(new Map());
@@ -643,6 +644,11 @@ export function KingsbviiiTerminal({
           if (pendingAccountSettlementsRef.current === 0) {
             tradeInProgressRef.current = false;
             setTradeInProgress(false);
+            const pendingRun = pendingRunRef.current;
+            pendingRunRef.current = null;
+            if (pendingRun && botEnabledRef.current) {
+              void executeTradeRef.current(pendingRun.setup, pendingRun.entryDigit);
+            }
           }
         };
 
@@ -700,6 +706,8 @@ export function KingsbviiiTerminal({
                 `RUN LIMIT · ${completedRunsRef.current} main trades completed · stopped.`,
                 true
               );
+            } else if (botEnabledRef.current) {
+              pendingRunRef.current = { setup, entryDigit };
             } else {
               sequencesRef.current.clear();
             }
@@ -866,6 +874,7 @@ export function KingsbviiiTerminal({
     mirrorProfitRef.current = 0;
     completedRunsRef.current = 0;
     runLimitRef.current = null;
+    pendingRunRef.current = null;
     setProfit(0);
     setMirrorProfit(0);
     baseStakeRef.current = stake;
@@ -1384,7 +1393,7 @@ export function KingsbviiiTerminal({
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
               1,000-tick scan · OVER 2/3 and UNDER 6/7 · trigger digits must be below 10.4% · Standard and Jump: 1 tick ·
-              1-second Volatility: 2 ticks · flat base stake · first trade win: stop after 3 main trades; first trade loss: stop after 2 · TP/SL stops all active accounts.
+              1-second Volatility: 2 ticks · flat base stake · first trade win: 3 back-to-back main trades; first trade loss: 2 back-to-back · TP/SL stops all active accounts.
             </p>
           </CardContent>
         </Card>
