@@ -64,13 +64,6 @@ interface SetupSequence {
   ticksWaiting: number;
 }
 
-interface RecoveryPlan {
-  symbol: KingsbviiiSymbol;
-  direction: Direction;
-  barrier: 3 | 6;
-  entryDigit: number | null;
-}
-
 interface TradeLogEntry {
   id: number;
   text: string;
@@ -108,8 +101,7 @@ function isOneSecondSymbol(symbol: KingsbviiiSymbol): boolean {
   return symbol.startsWith('1HZ');
 }
 
-function getTradeDuration(symbol: KingsbviiiSymbol, recovery: boolean): number {
-  if (recovery) return isOneSecondSymbol(symbol) ? 1 : 3;
+function getTradeDuration(symbol: KingsbviiiSymbol): number {
   return isOneSecondSymbol(symbol) ? 2 : 1;
 }
 
@@ -122,29 +114,11 @@ function getDigitCounts(digits: number[]): number[] {
 function evaluateSetups(
   histories: Map<KingsbviiiSymbol, DigitSample[]>,
   symbols: KingsbviiiSymbol[],
-  recoveryPlan: RecoveryPlan | null,
   blockedUntil: Map<string, number>,
   marketTickCounts: Map<KingsbviiiSymbol, number>,
   preferredSymbol?: KingsbviiiSymbol
 ): { setup: Setup | null; hasTie: boolean } {
   const candidates: Setup[] = [];
-
-  if (recoveryPlan) {
-    for (const symbol of symbols) {
-      if (symbol !== recoveryPlan.symbol) continue;
-      candidates.push({
-        ...recoveryPlan,
-        symbol,
-        triggerPercent: 0,
-        setupKey: `${symbol}:${recoveryPlan.direction}:${recoveryPlan.barrier}`,
-      });
-    }
-
-    return {
-      setup: candidates.find(({ symbol }) => symbol === preferredSymbol) ?? candidates[0] ?? null,
-      hasTie: false,
-    };
-  }
 
   for (const symbol of symbols) {
     const history = histories.get(symbol) ?? [];
@@ -194,16 +168,6 @@ function getDigitPercentages(history: DigitSample[]): number[] {
   return getDigitCounts(history.slice(-TICK_WINDOW).map(({ digit }) => digit)).map(
     (count) => (count / TICK_WINDOW) * 100
   );
-}
-
-function getRecoveryPlan(
-  direction: Direction,
-  symbol: KingsbviiiSymbol,
-  entryDigit: number | null
-): RecoveryPlan {
-  return direction === 'OVER'
-    ? { symbol, direction: 'OVER', barrier: 3, entryDigit }
-    : { symbol, direction: 'UNDER', barrier: 6, entryDigit };
 }
 
 function isConfirmingDigit(direction: Direction, barrier: Setup['barrier'], digit: number): boolean {
@@ -290,7 +254,6 @@ export function KingsbviiiTerminal({
   const [stopLoss, setStopLoss] = useState('10');
   const [profit, setProfit] = useState(0);
   const [mirrorProfit, setMirrorProfit] = useState(0);
-  const [recoveryPlan, setRecoveryPlan] = useState<RecoveryPlan | null>(null);
   const [botEnabled, setBotEnabled] = useState(false);
   const [isInitializing, setIsInitializing] = useState(false);
   const [status, setStatus] = useState<BotStatus>('STOPPED');
@@ -300,7 +263,9 @@ export function KingsbviiiTerminal({
   const [realContractsInFlight, setRealContractsInFlight] = useState(0);
 
   const botEnabledRef = useRef(false);
-  const mirrorEnabledRef = useRef(mirrorEnabled);
+  const mirrorEnabledRef = useRef(
+    mirrorEnabled && auth.activeAccount?.account_type === 'demo'
+  );
   const realReadyRef = useRef(false);
   const realWasConnectedRef = useRef(false);
   const scanGenerationRef = useRef(0);
@@ -317,17 +282,19 @@ export function KingsbviiiTerminal({
   const mirrorSettlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
   const profitRef = useRef(0);
   const mirrorProfitRef = useRef(0);
+  const completedRunsRef = useRef(0);
+  const runLimitRef = useRef<number | null>(null);
   const baseStakeRef = useRef(1);
   const takeProfitRef = useRef(10);
   const stopLossRef = useRef(10);
-  const recoveryPlanRef = useRef<RecoveryPlan | null>(null);
   const sequencesRef = useRef<Map<string, SetupSequence>>(new Map());
   const blockedUntilRef = useRef<Map<string, number>>(new Map());
   const marketTickCountsRef = useRef<Map<KingsbviiiSymbol, number>>(new Map());
   const activeSetupKeyRef = useRef<string | null>(null);
   const autoRestartLockedRef = useRef(false);
   const logIdRef = useRef(0);
-  mirrorEnabledRef.current = mirrorEnabled;
+  mirrorEnabledRef.current =
+    mirrorEnabled && auth.activeAccount?.account_type === 'demo';
   realReadyRef.current = !!realWs && isRealConnected && !!realAccountCurrency;
 
   useEffect(() => {
@@ -427,11 +394,10 @@ export function KingsbviiiTerminal({
       evaluateSetups(
         historiesRef.current,
         scannerMarkets,
-        recoveryPlan,
         blockedUntilRef.current,
         marketTickCountsRef.current
       ),
-    [marketDataVersion, recoveryPlan, scannerMarkets]
+    [marketDataVersion, scannerMarkets]
   );
   const percentageHistory = percentageMarket
     ? historiesRef.current.get(percentageMarket) ?? []
@@ -472,8 +438,6 @@ export function KingsbviiiTerminal({
       setBotEnabled(false);
       setStatus('STOPPED');
       autoRestartLockedRef.current = lockRestart;
-      recoveryPlanRef.current = null;
-      setRecoveryPlan(null);
       sequencesRef.current.clear();
       stopTickStreams();
       if (message) addLog(message);
@@ -514,7 +478,6 @@ export function KingsbviiiTerminal({
       let evaluation = evaluateSetups(
         historiesRef.current,
         scannerMarkets,
-        recoveryPlanRef.current,
         blockedUntilRef.current,
         marketTickCountsRef.current,
         symbol
@@ -525,10 +488,6 @@ export function KingsbviiiTerminal({
         activeSetupKeyRef.current = setup?.setupKey ?? null;
       }
       if (!setup || setup.symbol !== symbol) return;
-      if (recoveryPlanRef.current) {
-        void executeTradeRef.current(setup, recoveryPlanRef.current.entryDigit ?? digit);
-        return;
-      }
 
       const sequence = sequencesRef.current.get(setup.setupKey) ?? {
         armed: false,
@@ -551,7 +510,6 @@ export function KingsbviiiTerminal({
             evaluation = evaluateSetups(
               historiesRef.current,
               scannerMarkets,
-              recoveryPlanRef.current,
               blockedUntilRef.current,
               marketTickCountsRef.current
             );
@@ -594,11 +552,11 @@ export function KingsbviiiTerminal({
       if (
         !ws ||
         !auth.activeAccount ||
-        auth.activeAccount.account_type !== 'demo' ||
         tradeInProgressRef.current ||
         !botEnabledRef.current
       ) return;
-      const mirrorTrade = mirrorEnabledRef.current;
+      const mirrorTrade =
+        mirrorEnabledRef.current && auth.activeAccount.account_type === 'demo';
       if (
         mirrorTrade &&
         (!realWs || !isRealConnected || !realAccountCurrency)
@@ -610,12 +568,13 @@ export function KingsbviiiTerminal({
 
       const stake = baseStakeRef.current;
       const contractType = setup.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-      const recovery = recoveryPlanRef.current !== null;
+      const primaryAccountLabel =
+        auth.activeAccount.account_type === 'real' ? 'Real' : 'Demo';
       const marketPipSize = pipSizeFromPip(
         supportedMarkets.find((market) => market.underlying_symbol === setup.symbol)?.pip_size ?? 0.01
       );
       addLog(
-        `BUY ${setup.direction} ${setup.barrier} · ${entryDigit} · ${setup.symbol} · $${stake.toFixed(2)}${recovery ? ' · recovery' : ''}.`
+        `BUY ${setup.direction} ${setup.barrier} · ${entryDigit} · ${setup.symbol} · $${stake.toFixed(2)}.`
       );
       let buyAccepted = false;
       let demoMonitorStarted = false;
@@ -635,7 +594,7 @@ export function KingsbviiiTerminal({
           basis: 'stake',
           contract_type: contractType,
           currency,
-          duration: getTradeDuration(setup.symbol, recovery),
+          duration: getTradeDuration(setup.symbol),
           duration_unit: 't',
           underlying_symbol: setup.symbol,
           barrier: String(setup.barrier),
@@ -716,41 +675,32 @@ export function KingsbviiiTerminal({
 
             const won = result > 0;
             const settlementDigit = getSettlementDigit(contract, marketPipSize);
+            completedRunsRef.current += 1;
+            if (runLimitRef.current === null) runLimitRef.current = won ? 3 : 2;
             const nextProfit = profitRef.current + result;
             profitRef.current = nextProfit;
             setProfit(nextProfit);
             addLog(
-              `${won ? 'WIN' : 'LOSS'} · ${setup.direction} ${setup.barrier} · exit digit ${settlementDigit ?? 'unavailable'} · ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`,
+              `${won ? 'WIN' : 'LOSS'} · ${setup.direction} ${setup.barrier} · exit digit ${settlementDigit ?? 'unavailable'} · ${result >= 0 ? '+' : ''}$${result.toFixed(2)} · run ${completedRunsRef.current}/${runLimitRef.current} (${primaryAccountLabel}).`,
               won
             );
-
-            let nextRecoveryPlan: RecoveryPlan | null = null;
-            if (won) {
-              recoveryPlanRef.current = null;
-              setRecoveryPlan(null);
-            } else if (botEnabledRef.current) {
-              const oppositeDirection = setup.direction === 'OVER' ? 'UNDER' : 'OVER';
-              nextRecoveryPlan = getRecoveryPlan(
-                oppositeDirection,
-                setup.symbol,
-                settlementDigit
-              );
-              recoveryPlanRef.current = nextRecoveryPlan;
-              setRecoveryPlan(nextRecoveryPlan);
-            }
 
             const target = takeProfitRef.current;
             const limit = stopLossRef.current;
             if (target > 0 && nextProfit >= target) {
-              stopBot(`TP · Demo +$${nextProfit.toFixed(2)} · locked.`, true);
+              stopBot(`TP · ${primaryAccountLabel} +$${nextProfit.toFixed(2)} · stopped.`, true);
             } else if (limit > 0 && nextProfit <= -limit) {
-              stopBot(`SL · Demo $${nextProfit.toFixed(2)} · locked.`, true);
-            } else if (botEnabledRef.current && !won && nextRecoveryPlan) {
-              sequencesRef.current.clear();
-              addLog(
-                `RECOVERY SCAN · ${nextRecoveryPlan.direction} ${nextRecoveryPlan.barrier} · stake $${baseStakeRef.current.toFixed(2)}.`
+              stopBot(`SL · ${primaryAccountLabel} $${nextProfit.toFixed(2)} · stopped.`, true);
+            } else if (
+              botEnabledRef.current &&
+              runLimitRef.current !== null &&
+              completedRunsRef.current >= runLimitRef.current
+            ) {
+              stopBot(
+                `RUN LIMIT · ${completedRunsRef.current} main trades completed · stopped.`,
+                true
               );
-            } else if (won) {
+            } else {
               sequencesRef.current.clear();
             }
             finishAccountSettlement();
@@ -861,12 +811,8 @@ export function KingsbviiiTerminal({
           );
         } else if (!buyAccepted) {
           setErrorMessage(message);
-          if (recoveryPlanRef.current) {
-            stopBot(`RECOVERY BUY rejected · digit ${entryDigit} · ${message}.`);
-          } else {
-            setStatus(botEnabledRef.current ? 'SCANNING' : 'STOPPED');
-            addLog(`BUY rejected · digit ${entryDigit} · ${message}.`);
-          }
+          setStatus(botEnabledRef.current ? 'SCANNING' : 'STOPPED');
+          addLog(`BUY rejected · digit ${entryDigit} · ${message}.`);
         } else {
           setErrorMessage(`Contract was purchased but settlement monitoring failed: ${message}`);
           stopBot('STOP · purchased contract settlement monitoring failed.', true);
@@ -889,10 +835,6 @@ export function KingsbviiiTerminal({
   const startScanning = useCallback(async () => {
     if (!ws || !isConnected || !auth.wsUrl || !auth.activeAccount) {
       setErrorMessage('Connect and log in to your Deriv account before starting kingsbviii.');
-      return;
-    }
-    if (auth.activeAccount.account_type !== 'demo') {
-      setErrorMessage('Select a Demo account; this scanner never places its primary trades on Real.');
       return;
     }
     if (mirrorEnabledRef.current && (!realAccountId || !realReadyRef.current)) {
@@ -922,13 +864,13 @@ export function KingsbviiiTerminal({
     autoRestartLockedRef.current = false;
     profitRef.current = 0;
     mirrorProfitRef.current = 0;
+    completedRunsRef.current = 0;
+    runLimitRef.current = null;
     setProfit(0);
     setMirrorProfit(0);
     baseStakeRef.current = stake;
     takeProfitRef.current = target;
     stopLossRef.current = limit;
-    recoveryPlanRef.current = null;
-    setRecoveryPlan(null);
     sequencesRef.current.clear();
     blockedUntilRef.current.clear();
     activeSetupKeyRef.current = null;
@@ -1157,23 +1099,19 @@ export function KingsbviiiTerminal({
     []
   );
 
-  const nextPlanLabel = recoveryPlan
-    ? `${recoveryPlan.direction} ${recoveryPlan.barrier} · ${recoveryPlan.symbol} (recovery)`
-    : 'Auto scan';
+  const nextPlanLabel = 'Auto scan';
   const liveScanStatus = isInitializing
     ? 'Connecting to all open supported markets'
     : tradeInProgress
       ? 'Contract settling'
       : !botEnabled
         ? autoRestartLockedRef.current
-          ? 'TP/SL lock · manually reset to restart'
+          ? 'Stop condition reached · restart manually'
           : 'Scanner stopped · start to scan'
         : displayedSetup
-          ? recoveryPlan
-            ? `${displayedSetup.direction} ${displayedSetup.barrier} · immediate recovery using exit digit on same market`
-            : displayedSequence?.armed
-              ? `${displayedSetup.direction} ${displayedSetup.barrier} · opposite-side digit hit · confirmations ${displayedSequence.confirmations}/2`
-              : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for opposite-side digit`
+          ? displayedSequence?.armed
+            ? `${displayedSetup.direction} ${displayedSetup.barrier} · opposite-side digit hit · confirmations ${displayedSequence.confirmations}/2`
+            : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for opposite-side digit`
           : setupEvaluation.hasTie
             ? 'Tied percentage signals · waiting for a unique setup'
             : scannerMarkets.some(
@@ -1403,7 +1341,7 @@ export function KingsbviiiTerminal({
               <span className="font-semibold text-primary">
                 {Number(baseStake).toFixed(2)} {accountCurrency}
               </span>
-              <span className="ml-1 text-muted-foreground">· recovery: {nextPlanLabel}</span>
+              <span className="ml-1 text-muted-foreground">· flat stake · {nextPlanLabel}</span>
             </div>
 
             {errorMessage && (
@@ -1446,8 +1384,7 @@ export function KingsbviiiTerminal({
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
               1,000-tick scan · OVER 2/3 and UNDER 6/7 · trigger digits must be below 10.4% · Standard and Jump: 1 tick ·
-              1-second Volatility: 2 ticks · Recovery: 1 tick for 1-second Volatility, 3 ticks for other markets (including Jump and Constant Volatility).
-              TP/SL lock trading until manually restarted.
+              1-second Volatility: 2 ticks · flat base stake · first trade win: stop after 3 main trades; first trade loss: stop after 2 · TP/SL stops all active accounts.
             </p>
           </CardContent>
         </Card>

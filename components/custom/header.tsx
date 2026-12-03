@@ -332,7 +332,7 @@ export function Header({
             <span className="flex flex-col leading-tight">
               <span className="text-[11px] font-bold sm:text-xs">Demo to Real</span>
               <span className="text-[9px] font-semibold sm:text-[10px]">
-                {mirrorEnabled ? 'ON — Mirroring to Real' : 'OFF — Demo Only'}
+                {mirrorEnabled ? 'ON — Mirroring to Real' : 'OFF — Active account only'}
               </span>
             </span>
             <span

@@ -276,7 +276,11 @@ export function DigitsView({
         actions={<ThemeToggle />}
         mirrorEnabled={mirrorEnabled}
         onMirrorChange={setMirrorEnabled}
-        mirrorDisabled={!!editMode}
+        mirrorDisabled={
+          !!editMode ||
+          activeAccount?.account_type !== 'demo' ||
+          !accounts.some((account) => account.account_type === 'real')
+        }
       />
     );
   }, [
