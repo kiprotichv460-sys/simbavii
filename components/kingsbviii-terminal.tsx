@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils';
 
 const TICK_WINDOW = 1000;
 const MAX_TRIGGER_PERCENT = 10.4;
+const LOSS_RECOVERY_DURATION = 3;
 const KINGSBVIII_SYMBOLS = [
   'R_10',
   'R_15',
@@ -287,7 +288,11 @@ export function KingsbviiiTerminal({
   const baseStakeRef = useRef(1);
   const takeProfitRef = useRef(10);
   const stopLossRef = useRef(10);
-  const pendingRunRef = useRef<{ setup: Setup; entryDigit: number } | null>(null);
+  const pendingRunRef = useRef<{
+    setup: Setup;
+    entryDigit: number;
+    duration: number;
+  } | null>(null);
   const sequencesRef = useRef<Map<string, SetupSequence>>(new Map());
   const blockedUntilRef = useRef<Map<string, number>>(new Map());
   const marketTickCountsRef = useRef<Map<KingsbviiiSymbol, number>>(new Map());
@@ -544,12 +549,12 @@ export function KingsbviiiTerminal({
     [scannerMarkets]
   );
 
-  const executeTradeRef = useRef<(setup: Setup, entryDigit: number) => Promise<void>>(
-    async () => {}
-  );
+  const executeTradeRef = useRef<
+    (setup: Setup, entryDigit: number, duration?: number) => Promise<void>
+  >(async () => {});
 
   const executeTrade = useCallback(
-    async (setup: Setup, entryDigit: number) => {
+    async (setup: Setup, entryDigit: number, tradeDuration?: number) => {
       if (
         !ws ||
         !auth.activeAccount ||
@@ -568,6 +573,7 @@ export function KingsbviiiTerminal({
       setErrorMessage(null);
 
       const stake = baseStakeRef.current;
+      const duration = tradeDuration ?? getTradeDuration(setup.symbol);
       const contractType = setup.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
       const primaryAccountLabel =
         auth.activeAccount.account_type === 'real' ? 'Real' : 'Demo';
@@ -575,7 +581,7 @@ export function KingsbviiiTerminal({
         supportedMarkets.find((market) => market.underlying_symbol === setup.symbol)?.pip_size ?? 0.01
       );
       addLog(
-        `BUY ${setup.direction} ${setup.barrier} · ${entryDigit} · ${setup.symbol} · $${stake.toFixed(2)}.`
+        `BUY ${setup.direction} ${setup.barrier} · ${entryDigit} · ${setup.symbol} · ${duration} ticks · $${stake.toFixed(2)}.`
       );
       let buyAccepted = false;
       let demoMonitorStarted = false;
@@ -595,7 +601,7 @@ export function KingsbviiiTerminal({
           basis: 'stake',
           contract_type: contractType,
           currency,
-          duration: getTradeDuration(setup.symbol),
+          duration,
           duration_unit: 't',
           underlying_symbol: setup.symbol,
           barrier: String(setup.barrier),
@@ -647,7 +653,11 @@ export function KingsbviiiTerminal({
             const pendingRun = pendingRunRef.current;
             pendingRunRef.current = null;
             if (pendingRun && botEnabledRef.current) {
-              void executeTradeRef.current(pendingRun.setup, pendingRun.entryDigit);
+              void executeTradeRef.current(
+                pendingRun.setup,
+                pendingRun.entryDigit,
+                pendingRun.duration
+              );
             }
           }
         };
@@ -707,7 +717,11 @@ export function KingsbviiiTerminal({
                 true
               );
             } else if (botEnabledRef.current) {
-              pendingRunRef.current = { setup, entryDigit };
+              pendingRunRef.current = {
+                setup,
+                entryDigit,
+                duration: won ? getTradeDuration(setup.symbol) : LOSS_RECOVERY_DURATION,
+              };
             } else {
               sequencesRef.current.clear();
             }
