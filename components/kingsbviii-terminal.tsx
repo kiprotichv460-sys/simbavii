@@ -120,6 +120,7 @@ function evaluateSetups(
   if (recoveryPlan) {
     const recoveryDigits = recoveryPlan.direction === 'OVER' ? [0, 1, 2, 3] : [6, 7, 8, 9];
     for (const symbol of symbols) {
+      if (symbol !== recoveryPlan.symbol) continue;
       const history = histories.get(symbol) ?? [];
       if (history.length < TICK_WINDOW) continue;
 
@@ -189,8 +190,8 @@ function getRecoveryPlan(
   symbol: KingsbviiiSymbol
 ): RecoveryPlan {
   return direction === 'OVER'
-    ? { symbol, direction: 'UNDER', barrier: 6 }
-    : { symbol, direction: 'OVER', barrier: 3 };
+    ? { symbol, direction: 'OVER', barrier: 3 }
+    : { symbol, direction: 'UNDER', barrier: 6 };
 }
 
 function isConfirmingDigit(direction: Direction, barrier: Setup['barrier'], digit: number): boolean {
@@ -238,11 +239,9 @@ export function KingsbviiiTerminal({
   const activeMarketSymbol = activeSymbol?.underlying_symbol ?? '';
   const percentageMarket = isKingsbviiiSymbol(activeMarketSymbol) ? activeMarketSymbol : null;
   const [baseStake, setBaseStake] = useState('1');
-  const [martingale, setMartingale] = useState('1.3');
   const [takeProfit, setTakeProfit] = useState('10');
   const [stopLoss, setStopLoss] = useState('10');
   const [profit, setProfit] = useState(0);
-  const [currentStake, setCurrentStake] = useState(1);
   const [recoveryPlan, setRecoveryPlan] = useState<RecoveryPlan | null>(null);
   const [botEnabled, setBotEnabled] = useState(false);
   const [isInitializing, setIsInitializing] = useState(false);
@@ -262,8 +261,6 @@ export function KingsbviiiTerminal({
   const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
   const profitRef = useRef(0);
   const baseStakeRef = useRef(1);
-  const currentStakeRef = useRef(1);
-  const martingaleRef = useRef(1.3);
   const takeProfitRef = useRef(10);
   const stopLossRef = useRef(10);
   const recoveryPlanRef = useRef<RecoveryPlan | null>(null);
@@ -431,7 +428,7 @@ export function KingsbviiiTerminal({
       setStatus('TRADING');
       setErrorMessage(null);
 
-      const stake = currentStakeRef.current;
+      const stake = baseStakeRef.current;
       const contractType = setup.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
       const recovery = recoveryPlanRef.current !== null;
       const marketPipSize = pipSizeFromPip(
@@ -513,17 +510,12 @@ export function KingsbviiiTerminal({
             let nextRecoveryPlan: RecoveryPlan | null = null;
             if (won) {
               recoveryPlanRef.current = null;
-              currentStakeRef.current = baseStakeRef.current;
               setRecoveryPlan(null);
-              setCurrentStake(baseStakeRef.current);
             } else {
               nextRecoveryPlan =
                 recoveryPlanRef.current ?? getRecoveryPlan(setup.direction, setup.symbol);
               recoveryPlanRef.current = nextRecoveryPlan;
-              const nextStake = Number((stake * martingaleRef.current).toFixed(2));
-              currentStakeRef.current = nextStake;
               setRecoveryPlan(nextRecoveryPlan);
-              setCurrentStake(nextStake);
             }
 
             tradeInProgressRef.current = false;
@@ -536,9 +528,7 @@ export function KingsbviiiTerminal({
               setBotEnabled(false);
               setStatus('STOPPED');
               recoveryPlanRef.current = null;
-              currentStakeRef.current = baseStakeRef.current;
               setRecoveryPlan(null);
-              setCurrentStake(baseStakeRef.current);
               stopTickStreams();
               addLog(`TP · +$${nextProfit.toFixed(2)} · locked.`);
             } else if (limit > 0 && nextProfit <= -limit) {
@@ -547,16 +537,14 @@ export function KingsbviiiTerminal({
               setBotEnabled(false);
               setStatus('STOPPED');
               recoveryPlanRef.current = null;
-              currentStakeRef.current = baseStakeRef.current;
               setRecoveryPlan(null);
-              setCurrentStake(baseStakeRef.current);
               stopTickStreams();
               addLog(`SL · $${nextProfit.toFixed(2)} · locked.`);
             } else if (!won && nextRecoveryPlan) {
               sequencesRef.current.clear();
               setStatus('SCANNING');
               addLog(
-                `RECOVERY SCAN · ${nextRecoveryPlan.direction} ${nextRecoveryPlan.barrier} · stake $${currentStakeRef.current.toFixed(2)}.`
+                `RECOVERY SCAN · ${nextRecoveryPlan.direction} ${nextRecoveryPlan.barrier} · stake $${baseStakeRef.current.toFixed(2)}.`
               );
             } else if (botEnabledRef.current) {
               setStatus('SCANNING');
@@ -615,15 +603,10 @@ export function KingsbviiiTerminal({
       return;
     }
     const stake = Number(baseStake);
-    const multiplier = Number(martingale);
     const target = Number(takeProfit);
     const limit = Number(stopLoss);
     if (!Number.isFinite(stake) || stake < 0.35) {
       setErrorMessage('Base stake must be at least 0.35.');
-      return;
-    }
-    if (!Number.isFinite(multiplier) || multiplier <= 0) {
-      setErrorMessage('Martingale must be greater than zero.');
       return;
     }
     if (!Number.isFinite(target) || target <= 0 || !Number.isFinite(limit) || limit <= 0) {
@@ -642,13 +625,10 @@ export function KingsbviiiTerminal({
     profitRef.current = 0;
     setProfit(0);
     baseStakeRef.current = stake;
-    currentStakeRef.current = stake;
-    martingaleRef.current = multiplier;
     takeProfitRef.current = target;
     stopLossRef.current = limit;
     recoveryPlanRef.current = null;
     setRecoveryPlan(null);
-    setCurrentStake(stake);
     sequencesRef.current.clear();
     blockedUntilRef.current.clear();
     activeSetupKeyRef.current = null;
@@ -816,7 +796,6 @@ export function KingsbviiiTerminal({
     scannerMarkets,
     isConnected,
     isInitializing,
-    martingale,
     processTick,
     stopLoss,
     stopTickStreams,
@@ -1069,18 +1048,6 @@ export function KingsbviiiTerminal({
                 />
               </label>
               <label className="space-y-1 text-[11px] text-muted-foreground sm:text-xs">
-                Martingale multiplier
-                <Input
-                  className="h-9 px-2.5 text-sm"
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  value={martingale}
-                  disabled={botEnabled || tradeInProgress || isInitializing}
-                  onChange={(event) => setMartingale(event.target.value)}
-                />
-              </label>
-              <label className="space-y-1 text-[11px] text-muted-foreground sm:text-xs">
                 Take Profit ({accountCurrency})
                 <Input
                   className="h-9 px-2.5 text-sm"
@@ -1109,7 +1076,7 @@ export function KingsbviiiTerminal({
             <div className="rounded-lg bg-background px-2.5 py-2 text-xs sm:text-sm">
               Next stake:{' '}
               <span className="font-semibold text-primary">
-                {currentStake.toFixed(2)} {accountCurrency}
+                {Number(baseStake).toFixed(2)} {accountCurrency}
               </span>
               <span className="ml-1 text-muted-foreground">· recovery: {nextPlanLabel}</span>
             </div>
