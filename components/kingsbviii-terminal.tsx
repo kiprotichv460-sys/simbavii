@@ -19,8 +19,6 @@ import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 import { cn } from '@/lib/utils';
 
 const TICK_WINDOW = 1000;
-const RECOVERY_MAX_PERCENT = 10.4;
-
 const KINGSBVIII_SYMBOLS = [
   'R_10',
   'R_15',
@@ -69,6 +67,7 @@ interface RecoveryPlan {
   symbol: KingsbviiiSymbol;
   direction: Direction;
   barrier: 3 | 6;
+  entryDigit: number | null;
 }
 
 interface TradeLogEntry {
@@ -125,23 +124,12 @@ function evaluateSetups(
   const candidates: Setup[] = [];
 
   if (recoveryPlan) {
-    const recoveryDigits = recoveryPlan.direction === 'OVER' ? [0, 1, 2, 3] : [6, 7, 8, 9];
     for (const symbol of symbols) {
       if (symbol !== recoveryPlan.symbol) continue;
-      const history = histories.get(symbol) ?? [];
-      if (history.length < TICK_WINDOW) continue;
-
-      const counts = getDigitCounts(history.slice(-TICK_WINDOW).map(({ digit }) => digit));
-      if (
-        recoveryDigits.some((digit) => counts[digit] / TICK_WINDOW * 100 >= RECOVERY_MAX_PERCENT)
-      ) {
-        continue;
-      }
-
       candidates.push({
         ...recoveryPlan,
         symbol,
-        triggerPercent: Math.max(...recoveryDigits.map((digit) => counts[digit])) / TICK_WINDOW * 100,
+        triggerPercent: 0,
         setupKey: `${symbol}:${recoveryPlan.direction}:${recoveryPlan.barrier}`,
       });
     }
@@ -194,11 +182,12 @@ function getDigitPercentages(history: DigitSample[]): number[] {
 
 function getRecoveryPlan(
   direction: Direction,
-  symbol: KingsbviiiSymbol
+  symbol: KingsbviiiSymbol,
+  entryDigit: number | null
 ): RecoveryPlan {
   return direction === 'OVER'
-    ? { symbol, direction: 'OVER', barrier: 3 }
-    : { symbol, direction: 'UNDER', barrier: 6 };
+    ? { symbol, direction: 'OVER', barrier: 3, entryDigit }
+    : { symbol, direction: 'UNDER', barrier: 6, entryDigit };
 }
 
 function isConfirmingDigit(direction: Direction, barrier: Setup['barrier'], digit: number): boolean {
@@ -521,7 +510,7 @@ export function KingsbviiiTerminal({
       }
       if (!setup || setup.symbol !== symbol) return;
       if (recoveryPlanRef.current) {
-        void executeTradeRef.current(setup, digit);
+        void executeTradeRef.current(setup, recoveryPlanRef.current.entryDigit ?? digit);
         return;
       }
 
@@ -725,7 +714,9 @@ export function KingsbviiiTerminal({
               setRecoveryPlan(null);
             } else if (botEnabledRef.current) {
               nextRecoveryPlan =
-                recoveryPlanRef.current ?? getRecoveryPlan(setup.direction, setup.symbol);
+                recoveryPlanRef.current
+                  ? { ...recoveryPlanRef.current, entryDigit: settlementDigit }
+                  : getRecoveryPlan(setup.direction, setup.symbol, settlementDigit);
               recoveryPlanRef.current = nextRecoveryPlan;
               setRecoveryPlan(nextRecoveryPlan);
             }
