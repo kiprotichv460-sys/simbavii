@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils';
 
 const TICK_WINDOW = 1000;
 const MAX_TRIGGER_PERCENT = 10;
+const MAX_FALLBACK_TRIGGER_PERCENT = 10.4;
 const REQUIRED_CONFIRMATIONS = 1;
 const KINGSBVIII_SYMBOLS = [
   'R_10',
@@ -54,7 +55,7 @@ interface DigitSample {
 interface Setup {
   symbol: KingsbviiiSymbol;
   direction: Direction;
-  barrier: 3 | 6;
+  barrier: 2 | 3 | 6 | 7;
   triggerDigits: readonly number[];
   confirmationDigits: readonly number[];
   triggerPercent: number;
@@ -96,6 +97,21 @@ const STRATEGIES = [
   },
 ] as const;
 
+const FALLBACK_STRATEGIES = [
+  {
+    direction: 'OVER',
+    barrier: 2,
+    triggerDigits: [0, 1, 2],
+    confirmationDigits: [3, 4, 5, 6],
+  },
+  {
+    direction: 'UNDER',
+    barrier: 7,
+    triggerDigits: [7, 8, 9],
+    confirmationDigits: [3, 4, 5, 6],
+  },
+] as const;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -129,51 +145,64 @@ function evaluateSetups(
   marketTickCounts: Map<KingsbviiiSymbol, number>,
   preferredSymbol?: KingsbviiiSymbol
 ): { setup: Setup | null; hasTie: boolean } {
-  const candidates: Setup[] = [];
+  const strategyGroups = [
+    { strategies: STRATEGIES, maxTriggerPercent: MAX_TRIGGER_PERCENT },
+    {
+      strategies: FALLBACK_STRATEGIES,
+      maxTriggerPercent: MAX_FALLBACK_TRIGGER_PERCENT,
+    },
+  ] as const;
 
-  for (const symbol of symbols) {
-    const history = histories.get(symbol) ?? [];
-    for (const strategy of STRATEGIES) {
-      const setupKey = `${symbol}:${strategy.direction}:${strategy.barrier}`;
-      if (history.length < TICK_WINDOW + 1) continue;
+  for (const { strategies, maxTriggerPercent } of strategyGroups) {
+    const candidates: Setup[] = [];
 
-      const currentCounts = getDigitCounts(
-        history.slice(-TICK_WINDOW).map(({ digit }) => digit)
-      );
-      const triggerDigits: readonly number[] = strategy.triggerDigits;
-      if (
-        triggerDigits.some(
-          (digit) => (currentCounts[digit] / TICK_WINDOW) * 100 >= MAX_TRIGGER_PERCENT
-        )
-      ) {
-        continue;
+    for (const symbol of symbols) {
+      const history = histories.get(symbol) ?? [];
+      for (const strategy of strategies) {
+        const setupKey = `${symbol}:${strategy.direction}:${strategy.barrier}`;
+        if (history.length < TICK_WINDOW + 1) continue;
+
+        const currentCounts = getDigitCounts(
+          history.slice(-TICK_WINDOW).map(({ digit }) => digit)
+        );
+        const triggerDigits: readonly number[] = strategy.triggerDigits;
+        if (
+          triggerDigits.some(
+            (digit) => (currentCounts[digit] / TICK_WINDOW) * 100 >= maxTriggerPercent
+          )
+        ) {
+          continue;
+        }
+
+        const triggerPercent =
+          (Math.max(...triggerDigits.map((digit) => currentCounts[digit])) / TICK_WINDOW) * 100;
+
+        if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) continue;
+
+        candidates.push({
+          symbol,
+          direction: strategy.direction,
+          barrier: strategy.barrier,
+          triggerDigits: strategy.triggerDigits,
+          confirmationDigits: strategy.confirmationDigits,
+          triggerPercent,
+          setupKey,
+        });
       }
+    }
 
-      const triggerPercent =
-        (Math.max(...triggerDigits.map((digit) => currentCounts[digit])) / TICK_WINDOW) * 100;
-
-      if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) continue;
-
-      candidates.push({
-        symbol,
-        direction: strategy.direction,
-        barrier: strategy.barrier,
-        triggerDigits: strategy.triggerDigits,
-        confirmationDigits: strategy.confirmationDigits,
-        triggerPercent,
-        setupKey,
-      });
+    if (candidates.length > 0) {
+      candidates.sort((left, right) => left.triggerPercent - right.triggerPercent);
+      if (
+        candidates.length > 1 &&
+        candidates[0].triggerPercent === candidates[1].triggerPercent
+      ) {
+        return { setup: null, hasTie: true };
+      }
+      return { setup: candidates[0], hasTie: false };
     }
   }
-
-  candidates.sort((left, right) => left.triggerPercent - right.triggerPercent);
-  if (
-    candidates.length > 1 &&
-    candidates[0].triggerPercent === candidates[1].triggerPercent
-  ) {
-    return { setup: null, hasTie: true };
-  }
-  return { setup: candidates[0] ?? null, hasTie: false };
+  return { setup: null, hasTie: false };
 }
 
 function getDigitPercentages(history: DigitSample[]): number[] {
@@ -1406,7 +1435,7 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · OVER 3 and UNDER 6 · trigger digits must be below 10% · Standard and Jump: 1 tick ·
+              1,000-tick scan · OVER 3 and UNDER 6 trigger digits below 10% · fallback OVER 2 and UNDER 7 below 10.4% · Standard and Jump: 1 tick ·
               1-second Volatility: 2 ticks · flat base stake · keeps trading until TP or SL.
             </p>
           </CardContent>
