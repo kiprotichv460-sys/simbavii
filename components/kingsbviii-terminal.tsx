@@ -19,8 +19,7 @@ import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 import { cn } from '@/lib/utils';
 
 const TICK_WINDOW = 1000;
-const MAX_TRIGGER_PERCENT = 10.4;
-const LOSS_RECOVERY_DURATION = 3;
+const MAX_TRIGGER_PERCENT = 10;
 const REQUIRED_CONFIRMATIONS = 1;
 const KINGSBVIII_SYMBOLS = [
   'R_10',
@@ -297,7 +296,6 @@ export function KingsbviiiTerminal({
   const profitRef = useRef(0);
   const mirrorProfitRef = useRef(0);
   const completedRunsRef = useRef(0);
-  const runLimitRef = useRef<number | null>(null);
   const baseStakeRef = useRef(1);
   const takeProfitRef = useRef(10);
   const stopLossRef = useRef(10);
@@ -705,12 +703,11 @@ export function KingsbviiiTerminal({
             const won = result > 0;
             const settlementDigit = getSettlementDigit(contract, marketPipSize);
             completedRunsRef.current += 1;
-            if (runLimitRef.current === null) runLimitRef.current = won ? 3 : 2;
             const nextProfit = profitRef.current + result;
             profitRef.current = nextProfit;
             setProfit(nextProfit);
             addLog(
-              `${won ? 'WIN' : 'LOSS'} · ${setup.direction} ${setup.barrier} · exit digit ${settlementDigit ?? 'unavailable'} · ${result >= 0 ? '+' : ''}$${result.toFixed(2)} · run ${completedRunsRef.current}/${runLimitRef.current} (${primaryAccountLabel}).`,
+              `${won ? 'WIN' : 'LOSS'} · ${setup.direction} ${setup.barrier} · exit digit ${settlementDigit ?? 'unavailable'} · ${result >= 0 ? '+' : ''}$${result.toFixed(2)} · trade ${completedRunsRef.current} (${primaryAccountLabel}).`,
               won
             );
 
@@ -720,20 +717,11 @@ export function KingsbviiiTerminal({
               stopBot(`TP · ${primaryAccountLabel} +$${nextProfit.toFixed(2)} · stopped.`, true);
             } else if (limit > 0 && nextProfit <= -limit) {
               stopBot(`SL · ${primaryAccountLabel} $${nextProfit.toFixed(2)} · stopped.`, true);
-            } else if (
-              botEnabledRef.current &&
-              runLimitRef.current !== null &&
-              completedRunsRef.current >= runLimitRef.current
-            ) {
-              stopBot(
-                `RUN LIMIT · ${completedRunsRef.current} main trades completed · stopped.`,
-                true
-              );
             } else if (botEnabledRef.current) {
               pendingRunRef.current = {
                 setup,
                 entryDigit,
-                duration: won ? getTradeDuration(setup.symbol) : LOSS_RECOVERY_DURATION,
+                duration: getTradeDuration(setup.symbol),
               };
             } else {
               sequencesRef.current.clear();
@@ -900,7 +888,6 @@ export function KingsbviiiTerminal({
     profitRef.current = 0;
     mirrorProfitRef.current = 0;
     completedRunsRef.current = 0;
-    runLimitRef.current = null;
     pendingRunRef.current = null;
     setProfit(0);
     setMirrorProfit(0);
@@ -1419,8 +1406,8 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · OVER 2/3 and UNDER 6/7 · trigger digits must be below 10.4% · Standard and Jump: 1 tick ·
-              1-second Volatility: 2 ticks · flat base stake · first trade win: 3 back-to-back main trades; first trade loss: 2 back-to-back · TP/SL stops all active accounts.
+              1,000-tick scan · OVER 3 and UNDER 6 · trigger digits must be below 10% · Standard and Jump: 1 tick ·
+              1-second Volatility: 2 ticks · flat base stake · keeps trading until TP or SL.
             </p>
           </CardContent>
         </Card>
