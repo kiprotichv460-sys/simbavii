@@ -9,6 +9,27 @@ export interface M5FireCandle {
 
 export type M5FireBias = 'BUY' | 'SELL' | 'NEUTRAL';
 
+export interface M5FireSwing {
+  time: number;
+  price: number;
+  kind: 'high' | 'low';
+}
+
+export interface M5FireZone {
+  price: number;
+  low: number;
+  high: number;
+  kind: 'support' | 'resistance';
+}
+
+export interface M5FireTrendline {
+  kind: 'support' | 'resistance';
+  startTime: number;
+  startPrice: number;
+  endTime: number;
+  endPrice: number;
+}
+
 export interface M5FireAnalysis {
   bias: M5FireBias;
   confidence: number;
@@ -16,6 +37,15 @@ export interface M5FireAnalysis {
   context: string;
   score: number;
   nextCandleEstimate: M5FireCandle;
+  structure: string;
+  swings: M5FireSwing[];
+  zones: M5FireZone[];
+  trendlines: M5FireTrendline[];
+  levels: {
+    entry: number;
+    stopLoss: number | null;
+    takeProfit: number | null;
+  };
 }
 
 const LUNAR_MONTH_SECONDS = 29.530588853 * 24 * 60 * 60;
@@ -213,6 +243,25 @@ function structureDirection(pivots: Pivot[]): { score: number; label: string } {
   return { score: 0, label: 'range structure' };
 }
 
+function makeTrendline(
+  pivots: Pivot[],
+  candles: M5FireCandle[],
+  kind: M5FireTrendline['kind']
+): M5FireTrendline | null {
+  if (pivots.length < 2 || candles.length < 2) return null;
+  const [first, second] = pivots.slice(-2);
+  const slope = (second.price - first.price) / (second.index - first.index);
+  const startIndex = Math.max(0, candles.length - 70);
+  const endIndex = candles.length - 1;
+  return {
+    kind,
+    startTime: candles[startIndex].time,
+    startPrice: first.price + slope * (startIndex - first.index),
+    endTime: candles[endIndex].time,
+    endPrice: first.price + slope * (endIndex - first.index),
+  };
+}
+
 export function analyzeM5Fire(
   candles: M5FireCandle[],
   granularity = 300
@@ -349,6 +398,7 @@ export function analyzeM5Fire(
   const summary = `${notes.slice(0, 3).join(' · ')} · RSI ${rsiValue.toFixed(0)}`;
   const context = `Moon: ${lunarPhase(valid[valid.length - 1].time)} · Gann slope: ${gannContext} · tick activity proxy${range > 0 ? '' : ' unavailable'}`;
   const candleRange = volatility || Math.max(Math.abs(price) * 0.000001, Number.EPSILON);
+  const riskDistance = candleRange * 1.2;
   const estimatedBody = candleRange * (0.2 + ((confidence - 50) / 42) * 0.45);
   const direction = bias === 'BUY' ? 1 : bias === 'SELL' ? -1 : 0;
   const estimatedClose = price + direction * estimatedBody;
@@ -361,7 +411,53 @@ export function analyzeM5Fire(
     close: estimatedClose,
     activity: 0,
   };
-  return { bias, confidence, summary, context, score, nextCandleEstimate };
+  const swingPivots = pivots.filter((pivot) => pivot.index >= Math.max(0, valid.length - 70));
+  const supportPivots = swingPivots.filter((pivot) => pivot.kind === 'low');
+  const resistancePivots = swingPivots.filter((pivot) => pivot.kind === 'high');
+  const chartLastLow = supportPivots.at(-1);
+  const chartLastHigh = resistancePivots.at(-1);
+  const zones: M5FireZone[] = [];
+  if (chartLastLow) {
+    zones.push({
+      kind: 'support',
+      price: chartLastLow.price,
+      low: chartLastLow.price - candleRange * 0.12,
+      high: chartLastLow.price + candleRange * 0.12,
+    });
+  }
+  if (chartLastHigh) {
+    zones.push({
+      kind: 'resistance',
+      price: chartLastHigh.price,
+      low: chartLastHigh.price - candleRange * 0.12,
+      high: chartLastHigh.price + candleRange * 0.12,
+    });
+  }
+  const trendlines = [
+    makeTrendline(supportPivots, valid, 'support'),
+    makeTrendline(resistancePivots, valid, 'resistance'),
+  ].filter((line): line is M5FireTrendline => line !== null);
+  return {
+    bias,
+    confidence,
+    summary,
+    context,
+    score,
+    nextCandleEstimate,
+    structure: structure.label,
+    swings: swingPivots.map((pivot) => ({
+      time: valid[pivot.index].time,
+      price: pivot.price,
+      kind: pivot.kind,
+    })),
+    zones,
+    trendlines,
+    levels: {
+      entry: price,
+      stopLoss: direction ? price - direction * riskDistance : null,
+      takeProfit: direction ? price + direction * riskDistance * 2 : null,
+    },
+  };
 }
 
 export function alignCandleTime(epoch: number, granularity: number): number {

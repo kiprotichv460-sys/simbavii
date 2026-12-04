@@ -10,6 +10,7 @@ import { pipSizeFromPip } from '@/lib/digit-stats';
 import {
   alignCandleTime,
   analyzeM5Fire,
+  type M5FireAnalysis,
   type M5FireCandle,
 } from '@/lib/m5fire-analysis';
 
@@ -101,9 +102,13 @@ function mergeLiveCandle(
 function CandleChart({
   candles,
   forecast,
+  analysis,
+  granularity,
 }: {
   candles: M5FireCandle[];
   forecast?: M5FireCandle;
+  analysis?: M5FireAnalysis | null;
+  granularity: number;
 }) {
   const chartCandles = candles.slice(-70);
   const displayCandles = forecast ? [...chartCandles, forecast] : chartCandles;
@@ -116,8 +121,16 @@ function CandleChart({
   const height = 300;
   const padding = 18;
   const plotHeight = height - padding * 2;
-  const candleWidth = Math.max(3, (width - padding * 2) / displayCandles.length * 0.6);
+  const plotWidth = width - padding * 2;
+  const candleStep = plotWidth / displayCandles.length;
+  const candleWidth = Math.max(3, candleStep * 0.6);
   const y = (price: number) => padding + ((maxPrice - price) / range) * plotHeight;
+  const startTime = chartCandles[0]?.time ?? 0;
+  const timeX = (time: number) => {
+    const candleIndex = chartCandles.findIndex((candle) => candle.time === time);
+    const index = candleIndex >= 0 ? candleIndex : (time - startTime) / granularity;
+    return padding + (index + 0.5) * candleStep;
+  };
 
   return (
     <div className="w-full overflow-hidden rounded-lg border border-border bg-black/20">
@@ -140,9 +153,52 @@ function CandleChart({
             strokeDasharray="3 5"
           />
         ))}
+        {analysis?.zones.map((zone) => (
+          <g key={zone.kind}>
+            <rect
+              x={padding}
+              y={y(zone.high)}
+              width={plotWidth}
+              height={Math.max(1, y(zone.low) - y(zone.high))}
+              fill={zone.kind === 'support' ? '#10b981' : '#f43f5e'}
+              fillOpacity="0.08"
+            />
+            <line
+              x1={padding}
+              x2={width - padding}
+              y1={y(zone.price)}
+              y2={y(zone.price)}
+              stroke={zone.kind === 'support' ? '#10b981' : '#f43f5e'}
+              strokeDasharray="5 4"
+              strokeOpacity="0.85"
+            />
+            <text
+              x={width - padding - 4}
+              y={y(zone.price) - 4}
+              textAnchor="end"
+              fill={zone.kind === 'support' ? '#10b981' : '#f43f5e'}
+              fontSize="10"
+            >
+              {zone.kind === 'support' ? 'Support' : 'Resistance'}
+            </text>
+          </g>
+        ))}
+        {analysis?.trendlines.map((trendline) => (
+          <line
+            key={trendline.kind}
+            x1={timeX(trendline.startTime)}
+            x2={timeX(trendline.endTime)}
+            y1={y(trendline.startPrice)}
+            y2={y(trendline.endPrice)}
+            stroke={trendline.kind === 'support' ? '#34d399' : '#fb7185'}
+            strokeWidth="1.5"
+            strokeDasharray="7 4"
+            strokeOpacity="0.9"
+          />
+        ))}
         {displayCandles.map((candle, index) => {
           const isForecast = forecast !== undefined && index === displayCandles.length - 1;
-          const x = padding + (index + 0.5) * ((width - padding * 2) / displayCandles.length);
+          const x = padding + (index + 0.5) * candleStep;
           const bullish = candle.close >= candle.open;
           const top = y(Math.max(candle.open, candle.close));
           const bodyHeight = Math.max(1.5, Math.abs(y(candle.open) - y(candle.close)));
@@ -174,6 +230,25 @@ function CandleChart({
             </g>
           );
         })}
+        {analysis?.swings.map((swing) => (
+          <g key={`${swing.kind}-${swing.time}`}>
+            <circle
+              cx={timeX(swing.time)}
+              cy={y(swing.price)}
+              r="2.5"
+              fill={swing.kind === 'high' ? '#fb7185' : '#34d399'}
+            />
+            <text
+              x={timeX(swing.time)}
+              y={y(swing.price) + (swing.kind === 'high' ? -6 : 12)}
+              textAnchor="middle"
+              fill={swing.kind === 'high' ? '#fb7185' : '#34d399'}
+              fontSize="9"
+            >
+              {swing.kind === 'high' ? 'SH' : 'SL'}
+            </text>
+          </g>
+        ))}
       </svg>
       {forecast && (
         <p className="px-3 pb-2 text-[11px] text-muted-foreground">
@@ -304,12 +379,18 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
   const chartCandles = candlesByTimeframe[timeframe] ?? [];
   const chartAnalysis = analyzeM5Fire(chartCandles, timeframe);
   const selectedMarket = symbols.find((symbol) => symbol.underlying_symbol === selectedSymbol);
+  const selectedMarketGroup = marketGroup(selectedMarket);
+  const forexNewsUnavailable = selectedMarketGroup === 'Forex';
+  const recommendation =
+    forexNewsUnavailable || !chartAnalysis || chartAnalysis.bias === 'NEUTRAL'
+      ? 'NO TRADE / WAIT'
+      : chartAnalysis.bias;
   const currentTimeframe = TIMEFRAMES.find((item) => item.seconds === timeframe);
   const pipSize = pipSizeFromPip(selectedMarket?.pip_size ?? 0.01);
   const signalColor =
-    chartAnalysis?.bias === 'BUY'
+    recommendation === 'BUY'
       ? 'text-emerald-500'
-      : chartAnalysis?.bias === 'SELL'
+      : recommendation === 'SELL'
         ? 'text-rose-500'
         : 'text-muted-foreground';
   const nextCandleShape =
@@ -324,7 +405,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
       notifiedSignalRef.current = null;
       return;
     }
-    if (!chartAnalysis || chartAnalysis.bias === 'NEUTRAL' || !selectedSymbol) {
+    if (!chartAnalysis || recommendation !== chartAnalysis.bias || !selectedSymbol) {
       notifiedSignalRef.current = null;
       return;
     }
@@ -341,6 +422,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
     currentTimeframe,
     isActive,
     nextCandleShape,
+    recommendation,
     selectedMarket,
     selectedSymbol,
     timeframe,
@@ -406,21 +488,35 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
           )}
 
           {chartCandles.length ? (
-            <CandleChart candles={chartCandles} forecast={chartAnalysis?.nextCandleEstimate} />
+            <CandleChart
+              candles={chartCandles}
+              forecast={chartAnalysis?.nextCandleEstimate}
+              analysis={chartAnalysis}
+              granularity={timeframe}
+            />
           ) : (
             <div className="flex h-[240px] items-center justify-center rounded-lg border border-border bg-black/20 text-sm text-muted-foreground sm:h-[300px]">
               {isLoading ? 'Loading aligned candle history…' : 'Waiting for candle data'}
             </div>
           )}
 
+          {forexNewsUnavailable && (
+            <p
+              role="status"
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300"
+            >
+              Deriv calendar/news data is unavailable on this connection. High-impact events and actual/forecast/previous figures cannot be checked, so Forex recommendations are held at NO TRADE / WAIT.
+            </p>
+          )}
+
           <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_2fr]">
             <section className="rounded-lg border border-border p-4" aria-live="polite">
               <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                {currentTimeframe?.label ?? 'Chart'} signal · next candle
+                {currentTimeframe?.label ?? 'Chart'} recommendation
               </p>
               <div className="mt-1 flex items-baseline gap-2">
                 <span className={`text-2xl font-bold ${signalColor}`}>
-                  {chartAnalysis?.bias ?? 'WAITING'}
+                  {chartCandles.length < 20 && !chartAnalysis ? 'NO TRADE / WAIT' : recommendation}
                 </span>
                 <span className="text-sm text-muted-foreground">
                   {chartAnalysis
@@ -430,26 +526,39 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
               </div>
               {chartAnalysis && (
                 <>
-                  <p className="mt-3 text-sm font-medium">{nextCandleShape}</p>
+                  <p className="mt-3 text-sm font-medium">
+                    {forexNewsUnavailable
+                      ? `Technical bias: ${chartAnalysis.bias}`
+                      : nextCandleShape}
+                  </p>
                   <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
                     {(
                       [
-                        ['Open', chartAnalysis.nextCandleEstimate.open],
-                        ['High', chartAnalysis.nextCandleEstimate.high],
-                        ['Low', chartAnalysis.nextCandleEstimate.low],
-                        ['Close', chartAnalysis.nextCandleEstimate.close],
+                        ['Entry reference', chartAnalysis.levels.entry],
+                        ['Stop loss', chartAnalysis.levels.stopLoss],
+                        ['Take profit (2R)', chartAnalysis.levels.takeProfit],
+                        ['Estimate open', chartAnalysis.nextCandleEstimate.open],
+                        ['Estimate high', chartAnalysis.nextCandleEstimate.high],
+                        ['Estimate low', chartAnalysis.nextCandleEstimate.low],
+                        ['Estimate close', chartAnalysis.nextCandleEstimate.close],
                       ] as const
-                    ).map(([label, price]) => (
-                      <div key={label} className="flex justify-between gap-2">
-                        <dt className="text-muted-foreground">{label}</dt>
-                        <dd className="font-mono">{price.toFixed(pipSize)}</dd>
-                      </div>
-                    ))}
+                    ).filter(([, price]) => price !== null)
+                      .map(([label, price]) => (
+                        <div key={label} className="flex justify-between gap-2">
+                          <dt className="text-muted-foreground">{label}</dt>
+                          <dd className="font-mono">{price?.toFixed(pipSize)}</dd>
+                        </div>
+                      ))}
                   </dl>
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    Structure: {chartAnalysis.structure}
+                  </p>
                 </>
               )}
               <p className="mt-3 text-[11px] text-muted-foreground">
-                Technical estimate only; the actual candle may differ.
+                {forexNewsUnavailable
+                  ? 'Reference levels are technical only, not a trade signal. Verify news independently before trading.'
+                  : 'Analysis is advisory only; prices and estimated levels may change.'}
               </p>
             </section>
             <section className="rounded-lg border border-border p-4">
