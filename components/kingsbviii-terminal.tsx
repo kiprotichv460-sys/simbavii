@@ -21,6 +21,7 @@ import { cn } from '@/lib/utils';
 const TICK_WINDOW = 1000;
 const MAX_TRIGGER_PERCENT = 10.4;
 const LOSS_RECOVERY_DURATION = 3;
+const REQUIRED_CONFIRMATIONS = 1;
 const KINGSBVIII_SYMBOLS = [
   'R_10',
   'R_15',
@@ -54,7 +55,9 @@ interface DigitSample {
 interface Setup {
   symbol: KingsbviiiSymbol;
   direction: Direction;
-  barrier: 2 | 3 | 6 | 7;
+  barrier: 3 | 6;
+  triggerDigits: readonly number[];
+  confirmationDigits: readonly number[];
   triggerPercent: number;
   setupKey: string;
 }
@@ -80,10 +83,18 @@ interface TickData {
 }
 
 const STRATEGIES = [
-  { direction: 'OVER', barrier: 2, triggerDigits: [0, 1, 2] },
-  { direction: 'OVER', barrier: 3, triggerDigits: [0, 1, 2, 3] },
-  { direction: 'UNDER', barrier: 6, triggerDigits: [6, 7, 8, 9] },
-  { direction: 'UNDER', barrier: 7, triggerDigits: [7, 8, 9] },
+  {
+    direction: 'UNDER',
+    barrier: 6,
+    triggerDigits: [0, 1, 2, 3],
+    confirmationDigits: [3, 4, 5, 6],
+  },
+  {
+    direction: 'OVER',
+    barrier: 3,
+    triggerDigits: [6, 7, 8, 9],
+    confirmationDigits: [3, 4, 5, 6],
+  },
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -148,6 +159,8 @@ function evaluateSetups(
         symbol,
         direction: strategy.direction,
         barrier: strategy.barrier,
+        triggerDigits: strategy.triggerDigits,
+        confirmationDigits: strategy.confirmationDigits,
         triggerPercent,
         setupKey,
       });
@@ -171,12 +184,12 @@ function getDigitPercentages(history: DigitSample[]): number[] {
   );
 }
 
-function isConfirmingDigit(direction: Direction, barrier: Setup['barrier'], digit: number): boolean {
-  return direction === 'OVER' ? digit > barrier : digit < barrier;
+function isConfirmingDigit(setup: Setup, digit: number): boolean {
+  return setup.confirmationDigits.includes(digit);
 }
 
 function isEntryTriggerDigit(setup: Setup, digit: number): boolean {
-  return setup.direction === 'OVER' ? digit <= setup.barrier : digit >= setup.barrier;
+  return setup.triggerDigits.includes(digit);
 }
 
 function getSettlementDigit(contract: Record<string, unknown>, pipSize: number): number | null {
@@ -534,9 +547,9 @@ export function KingsbviiiTerminal({
         return;
       }
 
-      if (isConfirmingDigit(setup.direction, setup.barrier, digit)) {
+      if (isConfirmingDigit(setup, digit)) {
         sequence.confirmations += 1;
-        if (sequence.confirmations === 2) {
+        if (sequence.confirmations === REQUIRED_CONFIRMATIONS) {
           sequencesRef.current.delete(setup.setupKey);
           void executeTradeRef.current(setup, digit);
           return;
@@ -1133,8 +1146,8 @@ export function KingsbviiiTerminal({
           : 'Scanner stopped · start to scan'
         : displayedSetup
           ? displayedSequence?.armed
-            ? `${displayedSetup.direction} ${displayedSetup.barrier} · opposite-side digit hit · confirmations ${displayedSequence.confirmations}/2`
-            : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for opposite-side digit`
+            ? `${displayedSetup.direction} ${displayedSetup.barrier} · confirmation digit hit · confirmations ${displayedSequence.confirmations}/${REQUIRED_CONFIRMATIONS}`
+            : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for confirmation digit`
           : setupEvaluation.hasTie
             ? 'Tied percentage signals · waiting for a unique setup'
             : scannerMarkets.some(
