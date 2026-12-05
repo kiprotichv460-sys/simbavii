@@ -61,6 +61,7 @@ interface Setup {
   triggerDigits: readonly number[];
   confirmationDigits: readonly number[];
   triggerPercent: number;
+  maxTriggerPercent: number;
   setupKey: string;
 }
 
@@ -183,6 +184,7 @@ function evaluateSetups(
           triggerDigits: strategy.triggerDigits,
           confirmationDigits: strategy.confirmationDigits,
           triggerPercent,
+          maxTriggerPercent: strategy.maxTriggerPercent,
           setupKey,
         });
       }
@@ -215,6 +217,16 @@ function isConfirmingDigit(setup: Setup, digit: number): boolean {
 
 function isEntryTriggerDigit(setup: Setup, digit: number): boolean {
   return setup.triggerDigits.includes(digit);
+}
+
+function isSetupThresholdMet(setup: Setup, history: DigitSample[]): boolean {
+  if (history.length < TICK_WINDOW) return false;
+  const counts = getDigitCounts(history.slice(-TICK_WINDOW).map(({ digit }) => digit));
+  const triggerPercent =
+    (setup.triggerDigits.reduce((sum, digit) => sum + counts[digit], 0) /
+      TICK_WINDOW) *
+    100;
+  return triggerPercent < setup.maxTriggerPercent;
 }
 
 function getSettlementDigit(contract: Record<string, unknown>, pipSize: number): number | null {
@@ -531,6 +543,12 @@ export function KingsbviiiTerminal({
         activeSetupKeyRef.current = setup?.setupKey ?? null;
       }
       if (!setup || setup.symbol !== symbol) return;
+
+      const setupHistory = historiesRef.current.get(symbol) ?? [];
+      if (!isSetupThresholdMet(setup, setupHistory)) {
+        sequencesRef.current.delete(setup.setupKey);
+        return;
+      }
 
       const sequence = sequencesRef.current.get(setup.setupKey) ?? {
         armed: false,
