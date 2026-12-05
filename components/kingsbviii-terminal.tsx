@@ -160,33 +160,31 @@ function evaluateSetups(
     for (const symbol of symbols) {
       const history = histories.get(symbol) ?? [];
       for (const strategy of strategies) {
-        const setupKey = `${symbol}:${strategy.direction}:${strategy.barrier}`;
         if (history.length < TICK_WINDOW + 1) continue;
 
         const currentCounts = getDigitCounts(
           history.slice(-TICK_WINDOW).map(({ digit }) => digit)
         );
-        const triggerDigits: readonly number[] = strategy.triggerDigits;
-        const triggerPercent =
-          (triggerDigits.reduce((sum, digit) => sum + currentCounts[digit], 0) /
-            TICK_WINDOW) *
-          100;
-        if (triggerPercent >= strategy.maxTriggerPercent) {
-          continue;
+        for (const triggerDigit of strategy.triggerDigits) {
+          const triggerPercent = (currentCounts[triggerDigit] / TICK_WINDOW) * 100;
+          if (triggerPercent > strategy.maxTriggerPercent) continue;
+
+          const setupKey = `${symbol}:${strategy.direction}:${strategy.barrier}:${triggerDigit}`;
+          if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) {
+            continue;
+          }
+
+          candidates.push({
+            symbol,
+            direction: strategy.direction,
+            barrier: strategy.barrier,
+            triggerDigits: [triggerDigit],
+            confirmationDigits: strategy.confirmationDigits,
+            triggerPercent,
+            maxTriggerPercent: strategy.maxTriggerPercent,
+            setupKey,
+          });
         }
-
-        if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) continue;
-
-        candidates.push({
-          symbol,
-          direction: strategy.direction,
-          barrier: strategy.barrier,
-          triggerDigits: strategy.triggerDigits,
-          confirmationDigits: strategy.confirmationDigits,
-          triggerPercent,
-          maxTriggerPercent: strategy.maxTriggerPercent,
-          setupKey,
-        });
       }
     }
 
@@ -220,7 +218,7 @@ function isSetupThresholdMet(setup: Setup, history: DigitSample[]): boolean {
     (setup.triggerDigits.reduce((sum, digit) => sum + counts[digit], 0) /
       TICK_WINDOW) *
     100;
-  return triggerPercent < setup.maxTriggerPercent;
+  return triggerPercent <= setup.maxTriggerPercent;
 }
 
 function getSettlementDigit(contract: Record<string, unknown>, pipSize: number): number | null {
@@ -1463,7 +1461,7 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · OVER 3 below 10% · OVER 2 below 10.4% · UNDER 6 below 10% · UNDER 7 below 10.4% · Standard and Jump: 1 tick ·
+              1,000-tick scan · trigger digit ≤10% for OVER 3 / UNDER 6 · ≤10.4% for OVER 2 / UNDER 7 · Standard and Jump: 1 tick ·
               1-second Volatility: 2 ticks · flat base stake · keeps trading until TP or SL.
             </p>
           </CardContent>
