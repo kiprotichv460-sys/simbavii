@@ -461,6 +461,7 @@ export function DigitsView({
             onSymbolLockChange={setMwechecheSymbolLocked}
             symbolLockedByOtherMode={kingsbviiiSymbolLocked}
             isActive={activeTab === 'mwecheche'}
+            currentTick={currentTick}
           />
         </div>
       )}

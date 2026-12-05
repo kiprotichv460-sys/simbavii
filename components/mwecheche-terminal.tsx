@@ -1,7 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ActiveSymbol, BuyResponse, ProposalResponse } from '@deriv/core';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ActiveSymbol, BuyResponse, ProposalResponse, Tick } from '@deriv/core';
 import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
 import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 
@@ -36,29 +36,8 @@ interface TradeLogEntry {
   tone: LogTone;
 }
 
-interface ParsedTick {
-  symbol: string;
-  quote: number;
-  epoch: number;
-  pipSize?: number;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
-}
-
-function getParsedTick(data: Record<string, unknown>): ParsedTick | null {
-  if (!isRecord(data.tick)) return null;
-  const { symbol, quote, epoch, pip_size: pipSize } = data.tick;
-  if (typeof symbol !== 'string' || typeof quote !== 'number' || typeof epoch !== 'number') {
-    return null;
-  }
-  return {
-    symbol,
-    quote,
-    epoch,
-    ...(typeof pipSize === 'number' ? { pipSize } : {}),
-  };
 }
 
 function getErrorMessage(error: unknown): string {
@@ -86,6 +65,7 @@ export function MwechecheTerminal({
   onSymbolLockChange,
   symbolLockedByOtherMode = false,
   isActive = false,
+  currentTick,
 }: {
   symbols: ActiveSymbol[];
   activeSymbol: ActiveSymbol | null;
@@ -93,6 +73,7 @@ export function MwechecheTerminal({
   onSymbolLockChange: (locked: boolean) => void;
   symbolLockedByOtherMode?: boolean;
   isActive?: boolean;
+  currentTick: Tick | null;
 }) {
   const { ws, isConnected, auth } = useDerivWSContext();
   const symbol = activeSymbol?.underlying_symbol ?? '1HZ10V';
@@ -118,14 +99,12 @@ export function MwechecheTerminal({
   const activeTradesRef = useRef(0);
   const tickCountRef = useRef(0);
   const logIdRef = useRef(0);
+  const lastProcessedTickRef = useRef<Tick | null>(null);
+  const trackedSymbolRef = useRef(symbol);
 
   botsRef.current = bots;
   limitsRef.current = { takeProfit: Number(takeProfit), stopLoss: Number(stopLoss) };
 
-  const pipSizes = useMemo(
-    () => new Map(symbols.map((item) => [item.underlying_symbol, item.pip_size])),
-    [symbols]
-  );
   const addLog = useCallback((text: string, tone: LogTone = 'neutral') => {
     const entry = {
       id: ++logIdRef.current,
@@ -158,68 +137,29 @@ export function MwechecheTerminal({
   }, [activeTrades, masterRunning, onSymbolLockChange]);
 
   useEffect(() => {
-    if (!isActive) return;
+    if (!isActive) {
+      lastProcessedTickRef.current = currentTick;
+      return;
+    }
     const socket = ws;
     if (!socket || !isConnected) {
       setStreamStatus('reconnecting');
       return;
     }
+    setStreamStatus(currentTick ? 'streaming' : 'connected');
+    if (!currentTick || currentTick === lastProcessedTickRef.current) return;
+    lastProcessedTickRef.current = currentTick;
+    if (currentTick.symbol !== symbol) return;
+    const digit = getLastDigit(currentTick.quote, pipSizeFromPip(currentTick.pip_size));
 
-    let disposed = false;
-    let unsubscribe: (() => Promise<void>) | null = null;
-    const pipSize = pipSizeFromPip(pipSizes.get(symbol) ?? 0.01);
-    tickCountRef.current = 0;
-    setTickCount(0);
-    setLatestDigit(null);
-    setLatestEpoch(null);
-    setDigits([]);
-    setStreamStatus('connecting');
-    setErrorMessage(null);
-
-    const startStream = async () => {
-      try {
-        const subscription = await socket.subscribe({ ticks: symbol }, (data) => {
-          if (disposed || data.msg_type !== 'tick') return;
-          const tick = getParsedTick(data);
-          if (!tick || tick.symbol !== symbol) return;
-
-          const digit = getLastDigit(tick.quote, tick.pipSize ?? pipSize);
-          const currentTick = tickCountRef.current + 1;
-          tickCountRef.current = currentTick;
-          setTickCount(currentTick);
-          setLatestDigit(digit);
-          setLatestEpoch(tick.epoch);
-          setDigits((current) => [...current, digit].slice(-100));
-          setStreamStatus('streaming');
-          const nextBots = botsRef.current.map((bot) =>
-            bot.digit === digit ? { ...bot, hits: bot.hits + 1 } : bot
-          );
-          botsRef.current = nextBots;
-          setBots(nextBots);
-          addLog(`Tick ${currentTick} · digit ${digit} hit Bot ${digit}.`);
-
-          const bot = botsRef.current[digit];
-          if (masterRunningRef.current && bot.enabled) {
-            void executeTrade(digit, Number(bot.stake), currentTick);
-          } else if (masterRunningRef.current) {
-            addLog(`Bot ${digit} is disabled · no trade opened.`);
-          }
-        });
-
-        if (disposed) {
-          await subscription.unsubscribe();
-          return;
-        }
-        unsubscribe = subscription.unsubscribe;
-        setStreamStatus(tickCountRef.current > 0 ? 'streaming' : 'connected');
-      } catch (error) {
-        if (disposed) return;
-        const message = getErrorMessage(error);
-        setStreamStatus('reconnecting');
-        setErrorMessage(message);
-        addLog(`Tick stream failed · ${message}.`, 'negative');
-      }
-    };
+    if (trackedSymbolRef.current !== symbol) {
+      trackedSymbolRef.current = symbol;
+      tickCountRef.current = 0;
+      setTickCount(0);
+      setLatestDigit(null);
+      setLatestEpoch(null);
+      setDigits([]);
+    }
 
     const executeTrade = async (digit: number, stake: number, tick: number) => {
       const currentBot = botsRef.current[digit];
@@ -332,22 +272,32 @@ export function MwechecheTerminal({
       }
     };
 
-    void startStream();
-    return () => {
-      disposed = true;
-      if (unsubscribe) {
-        void unsubscribe().catch((error: unknown) => {
-          addLog(`Tick stream close failed · ${getErrorMessage(error)}.`, 'negative');
-        });
-      }
-      setStreamStatus('reconnecting');
-    };
+    const currentTickNumber = tickCountRef.current + 1;
+    tickCountRef.current = currentTickNumber;
+    setTickCount(currentTickNumber);
+    setLatestDigit(digit);
+    setLatestEpoch(currentTick.epoch);
+    setDigits((current) => [...current, digit].slice(-100));
+    setStreamStatus('streaming');
+    const nextBots = botsRef.current.map((bot) =>
+      bot.digit === digit ? { ...bot, hits: bot.hits + 1 } : bot
+    );
+    botsRef.current = nextBots;
+    setBots(nextBots);
+    addLog(`Tick ${currentTickNumber} · digit ${digit} hit Bot ${digit}.`);
+
+    const bot = botsRef.current[digit];
+    if (masterRunningRef.current && bot.enabled) {
+      void executeTrade(digit, Number(bot.stake), currentTickNumber);
+    } else if (masterRunningRef.current) {
+      addLog(`Bot ${digit} is disabled · no trade opened.`);
+    }
   }, [
     addLog,
     auth.wsUrl,
+    currentTick,
     isActive,
     isConnected,
-    pipSizes,
     symbol,
     updateBot,
     updateTradeCount,
