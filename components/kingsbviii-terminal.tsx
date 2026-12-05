@@ -19,8 +19,10 @@ import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 import { cn } from '@/lib/utils';
 
 const TICK_WINDOW = 1000;
-const MAX_TRIGGER_PERCENT = 10;
-const MAX_FALLBACK_TRIGGER_PERCENT = 10.4;
+const OVER_2_MAX_TRIGGER_PERCENT = 10.4;
+const OVER_3_MAX_TRIGGER_PERCENT = 10;
+const UNDER_6_MAX_TRIGGER_PERCENT = 10;
+const UNDER_7_MAX_TRIGGER_PERCENT = 10;
 const REQUIRED_CONFIRMATIONS = 1;
 const KINGSBVIII_SYMBOLS = [
   'R_10',
@@ -88,12 +90,14 @@ const STRATEGIES = [
     barrier: 6,
     triggerDigits: [0, 1, 2, 3],
     confirmationDigits: [3, 4, 5, 6],
+    maxTriggerPercent: UNDER_6_MAX_TRIGGER_PERCENT,
   },
   {
     direction: 'OVER',
     barrier: 3,
-    triggerDigits: [6, 7, 8, 9],
+    triggerDigits: [7, 8, 9],
     confirmationDigits: [3, 4, 5, 6],
+    maxTriggerPercent: OVER_3_MAX_TRIGGER_PERCENT,
   },
 ] as const;
 
@@ -101,14 +105,16 @@ const FALLBACK_STRATEGIES = [
   {
     direction: 'OVER',
     barrier: 2,
-    triggerDigits: [0, 1, 2],
+    triggerDigits: [7, 8, 9],
     confirmationDigits: [3, 4, 5, 6],
+    maxTriggerPercent: OVER_2_MAX_TRIGGER_PERCENT,
   },
   {
     direction: 'UNDER',
     barrier: 7,
-    triggerDigits: [7, 8, 9],
+    triggerDigits: [0, 1, 2],
     confirmationDigits: [3, 4, 5, 6],
+    maxTriggerPercent: UNDER_7_MAX_TRIGGER_PERCENT,
   },
 ] as const;
 
@@ -145,15 +151,9 @@ function evaluateSetups(
   marketTickCounts: Map<KingsbviiiSymbol, number>,
   preferredSymbol?: KingsbviiiSymbol
 ): { setup: Setup | null; hasTie: boolean } {
-  const strategyGroups = [
-    { strategies: STRATEGIES, maxTriggerPercent: MAX_TRIGGER_PERCENT },
-    {
-      strategies: FALLBACK_STRATEGIES,
-      maxTriggerPercent: MAX_FALLBACK_TRIGGER_PERCENT,
-    },
-  ] as const;
+  const strategyGroups = [STRATEGIES, FALLBACK_STRATEGIES] as const;
 
-  for (const { strategies, maxTriggerPercent } of strategyGroups) {
+  for (const strategies of strategyGroups) {
     const candidates: Setup[] = [];
 
     for (const symbol of symbols) {
@@ -166,16 +166,13 @@ function evaluateSetups(
           history.slice(-TICK_WINDOW).map(({ digit }) => digit)
         );
         const triggerDigits: readonly number[] = strategy.triggerDigits;
-        if (
-          triggerDigits.some(
-            (digit) => (currentCounts[digit] / TICK_WINDOW) * 100 >= maxTriggerPercent
-          )
-        ) {
+        const triggerPercent =
+          (triggerDigits.reduce((sum, digit) => sum + currentCounts[digit], 0) /
+            TICK_WINDOW) *
+          100;
+        if (triggerPercent >= strategy.maxTriggerPercent) {
           continue;
         }
-
-        const triggerPercent =
-          (Math.max(...triggerDigits.map((digit) => currentCounts[digit])) / TICK_WINDOW) * 100;
 
         if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) continue;
 
@@ -1435,7 +1432,7 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · OVER 3 and UNDER 6 trigger digits below 10% · fallback OVER 2 and UNDER 7 below 10.4% · Standard and Jump: 1 tick ·
+              1,000-tick scan · OVER 3 below 10% · OVER 2 below 10.4% · UNDER 6 and UNDER 7 below 10% · Standard and Jump: 1 tick ·
               1-second Volatility: 2 ticks · flat base stake · keeps trading until TP or SL.
             </p>
           </CardContent>
