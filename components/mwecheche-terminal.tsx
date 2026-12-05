@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ActiveSymbol, BuyResponse, ProposalResponse, TicksHistoryResponse } from '@deriv/core';
+import type { ActiveSymbol, BuyResponse, ProposalResponse } from '@deriv/core';
 import { useDerivWSContext } from '@/components/custom/deriv-ws-provider';
 import { getLastDigit, pipSizeFromPip } from '@/lib/digit-stats';
 
@@ -18,35 +18,22 @@ const VOLATILITY_SYMBOLS = [
   'R_100',
 ] as const;
 
-type VolatilitySymbol = (typeof VOLATILITY_SYMBOLS)[number];
-type Direction = 'OVER' | 'UNDER';
-type TerminalMode = 'mwecheche' | 'kingsbviii';
-type BotPhase = 'main' | 'recovery';
 type StreamStatus = 'reconnecting' | 'connecting' | 'connected' | 'streaming';
+type LogTone = 'neutral' | 'positive' | 'negative';
 
-interface Signal {
-  symbol: VolatilitySymbol;
-  direction: Direction;
-  rareGroupPercent: number;
+interface BotConfig {
+  digit: number;
+  enabled: boolean;
+  stake: string;
+  hits: number;
+  lastResult: number | null;
 }
 
 interface TradeLogEntry {
   id: number;
   text: string;
   time: string;
-  tone: 'neutral' | 'positive' | 'negative';
-}
-
-interface TradeSettings {
-  symbol: string;
-  direction: Direction;
-  barrier: number;
-  streak: number;
-  baseStake: number;
-  multiplier: number;
-  takeProfit: number;
-  stopLoss: number;
-  ignoredDigits: number[];
+  tone: LogTone;
 }
 
 interface ParsedTick {
@@ -82,6 +69,16 @@ function formatClock(epoch: number): string {
   return new Date(epoch * 1000).toLocaleTimeString();
 }
 
+function createBots(): BotConfig[] {
+  return Array.from({ length: 10 }, (_, digit) => ({
+    digit,
+    enabled: true,
+    stake: '1',
+    hits: 0,
+    lastResult: null,
+  }));
+}
+
 export function MwechecheTerminal({
   symbols,
   activeSymbol,
@@ -89,7 +86,6 @@ export function MwechecheTerminal({
   onSymbolLockChange,
   symbolLockedByOtherMode = false,
   isActive = false,
-  mode = 'mwecheche',
 }: {
   symbols: ActiveSymbol[];
   activeSymbol: ActiveSymbol | null;
@@ -97,86 +93,40 @@ export function MwechecheTerminal({
   onSymbolLockChange: (locked: boolean) => void;
   symbolLockedByOtherMode?: boolean;
   isActive?: boolean;
-  mode?: TerminalMode;
 }) {
   const { ws, isConnected, auth } = useDerivWSContext();
   const symbol = activeSymbol?.underlying_symbol ?? '1HZ10V';
-  const [direction, setDirection] = useState<Direction>('OVER');
-  const [barrier, setBarrier] = useState(2);
-  const [streak, setStreak] = useState(3);
-  const [baseStake, setBaseStake] = useState('1');
-  const [multiplier, setMultiplier] = useState('1.3');
+  const [bots, setBots] = useState<BotConfig[]>(createBots);
+  const [masterRunning, setMasterRunning] = useState(false);
   const [takeProfit, setTakeProfit] = useState('10');
   const [stopLoss, setStopLoss] = useState('10');
-  const [ignoredDigits, setIgnoredDigits] = useState('');
-  const [botEnabled, setBotEnabled] = useState(false);
-  const [phase, setPhase] = useState<BotPhase>('main');
-  const [recoveryStake, setRecoveryStake] = useState(1);
   const [profit, setProfit] = useState(0);
-  const [tradeInProgress, setTradeInProgress] = useState(false);
   const [latestDigit, setLatestDigit] = useState<number | null>(null);
   const [latestEpoch, setLatestEpoch] = useState<number | null>(null);
-  const [latestReceivedAt, setLatestReceivedAt] = useState<number | null>(null);
-  const [now, setNow] = useState(Date.now());
   const [tickCount, setTickCount] = useState(0);
   const [digits, setDigits] = useState<number[]>([]);
+  const [activeTrades, setActiveTrades] = useState(0);
+  const [tradeCounts, setTradeCounts] = useState<number[]>(() => Array(10).fill(0));
   const [streamStatus, setStreamStatus] = useState<StreamStatus>('reconnecting');
   const [log, setLog] = useState<TradeLogEntry[]>([]);
-  const [scanBusy, setScanBusy] = useState(false);
-  const [signals, setSignals] = useState<Signal[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const settingsRef = useRef<TradeSettings>({
-    symbol,
-    direction,
-    barrier,
-    streak,
-    baseStake: Number(baseStake),
-    multiplier: Number(multiplier),
-    takeProfit: Number(takeProfit),
-    stopLoss: Number(stopLoss),
-    ignoredDigits: [],
-  });
-  settingsRef.current = {
-    symbol,
-    direction,
-    barrier,
-    streak,
-    baseStake: Number(baseStake),
-    multiplier: Number(multiplier),
-    takeProfit: Number(takeProfit),
-    stopLoss: Number(stopLoss),
-    ignoredDigits: ignoredDigits
-      .split(',')
-      .map((digit) => digit.trim())
-      .filter((digit) => digit !== '')
-      .map(Number)
-      .filter(
-        (digit, index, digits) =>
-          Number.isInteger(digit) && digit >= 0 && digit <= 9 && digits.indexOf(digit) === index
-      ),
-  };
-
-  const phaseRef = useRef<BotPhase>('main');
-  const botEnabledRef = useRef(false);
-  const tradeInProgressRef = useRef(false);
-  const recoveryStakeRef = useRef(1);
+  const botsRef = useRef(bots);
+  const masterRunningRef = useRef(false);
   const profitRef = useRef(0);
-  const streakRef = useRef(0);
-  const lossConfirmationCountRef = useRef(0);
-  const cycleContractPlacedRef = useRef(false);
-  const armedRef = useRef(false);
+  const limitsRef = useRef({ takeProfit: Number(takeProfit), stopLoss: Number(stopLoss) });
+  const activeTradesRef = useRef(0);
   const tickCountRef = useRef(0);
   const logIdRef = useRef(0);
-  const digitWindowRef = useRef<number[]>([]);
-  const streamTaskRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingTickForgetRef = useRef<Promise<void> | null>(null);
-  const mainSymbolPipSize = useMemo(
+
+  botsRef.current = bots;
+  limitsRef.current = { takeProfit: Number(takeProfit), stopLoss: Number(stopLoss) };
+
+  const pipSizes = useMemo(
     () => new Map(symbols.map((item) => [item.underlying_symbol, item.pip_size])),
     [symbols]
   );
-
-  const addLog = useCallback((text: string, tone: TradeLogEntry['tone'] = 'neutral') => {
+  const addLog = useCallback((text: string, tone: LogTone = 'neutral') => {
     const entry = {
       id: ++logIdRef.current,
       text,
@@ -186,43 +136,29 @@ export function MwechecheTerminal({
     setLog((current) => [entry, ...current].slice(0, 100));
   }, []);
 
-  useEffect(() => {
-    if (isActive) addLog(`Mode switched to ${mode === 'kingsbviii' ? 'kingsbviii' : 'Mwecheche'}.`);
-  }, [addLog, isActive, mode]);
+  const updateBot = useCallback((digit: number, patch: Partial<BotConfig>) => {
+    const nextBots = botsRef.current.map((bot) =>
+      bot.digit === digit ? { ...bot, ...patch } : bot
+    );
+    botsRef.current = nextBots;
+    setBots(nextBots);
+  }, []);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+  const updateTradeCount = useCallback((digit: number, change: 1 | -1) => {
+    activeTradesRef.current = Math.max(0, activeTradesRef.current + change);
+    setActiveTrades(activeTradesRef.current);
+    setTradeCounts((current) =>
+      current.map((count, index) => (index === digit ? Math.max(0, count + change) : count))
+    );
   }, []);
 
   useEffect(() => {
-    botEnabledRef.current = botEnabled;
-    if (!botEnabled) {
-      streakRef.current = 0;
-      armedRef.current = false;
-      lossConfirmationCountRef.current = 0;
-      cycleContractPlacedRef.current = false;
-    }
-  }, [botEnabled]);
-
-  useEffect(() => {
-    phaseRef.current = phase;
-  }, [phase]);
-
-  useEffect(() => {
-    recoveryStakeRef.current = recoveryStake;
-  }, [recoveryStake]);
-
-  useEffect(() => {
-    profitRef.current = profit;
-  }, [profit]);
-
-  useEffect(() => {
-    onSymbolLockChange(botEnabled || tradeInProgress);
+    onSymbolLockChange(masterRunning || activeTrades > 0);
     return () => onSymbolLockChange(false);
-  }, [botEnabled, onSymbolLockChange, tradeInProgress]);
+  }, [activeTrades, masterRunning, onSymbolLockChange]);
 
   useEffect(() => {
+    if (!isActive) return;
     const socket = ws;
     if (!socket || !isConnected) {
       setStreamStatus('reconnecting');
@@ -231,81 +167,108 @@ export function MwechecheTerminal({
 
     let disposed = false;
     let unsubscribe: (() => Promise<void>) | null = null;
-    const previousStreamTask = streamTaskRef.current;
+    const pipSize = pipSizeFromPip(pipSizes.get(symbol) ?? 0.01);
+    tickCountRef.current = 0;
+    setTickCount(0);
+    setLatestDigit(null);
+    setLatestEpoch(null);
+    setDigits([]);
     setStreamStatus('connecting');
     setErrorMessage(null);
 
-    const symbolPip = mainSymbolPipSize.get(symbol);
-    const pipSize = pipSizeFromPip(symbolPip ?? 0.01);
-    tickCountRef.current = 0;
-    lossConfirmationCountRef.current = 0;
-    cycleContractPlacedRef.current = false;
-    digitWindowRef.current = [];
-    setTickCount(0);
-    setDigits([]);
-    setLatestDigit(null);
-    setLatestEpoch(null);
-    setLatestReceivedAt(null);
+    const startStream = async () => {
+      try {
+        const subscription = await socket.subscribe({ ticks: symbol }, (data) => {
+          if (disposed || data.msg_type !== 'tick') return;
+          const tick = getParsedTick(data);
+          if (!tick || tick.symbol !== symbol) return;
 
-    const appendDigit = (digit: number) => {
-      digitWindowRef.current = [...digitWindowRef.current, digit].slice(-100);
-      setDigits(digitWindowRef.current);
+          const digit = getLastDigit(tick.quote, tick.pipSize ?? pipSize);
+          const currentTick = tickCountRef.current + 1;
+          tickCountRef.current = currentTick;
+          setTickCount(currentTick);
+          setLatestDigit(digit);
+          setLatestEpoch(tick.epoch);
+          setDigits((current) => [...current, digit].slice(-100));
+          setStreamStatus('streaming');
+          const nextBots = botsRef.current.map((bot) =>
+            bot.digit === digit ? { ...bot, hits: bot.hits + 1 } : bot
+          );
+          botsRef.current = nextBots;
+          setBots(nextBots);
+          addLog(`Tick ${currentTick} · digit ${digit} hit Bot ${digit}.`);
+
+          const bot = botsRef.current[digit];
+          if (masterRunningRef.current && bot.enabled) {
+            void executeTrade(digit, Number(bot.stake), currentTick);
+          } else if (masterRunningRef.current) {
+            addLog(`Bot ${digit} is disabled · no trade opened.`);
+          }
+        });
+
+        if (disposed) {
+          await subscription.unsubscribe();
+          return;
+        }
+        unsubscribe = subscription.unsubscribe;
+        setStreamStatus(tickCountRef.current > 0 ? 'streaming' : 'connected');
+      } catch (error) {
+        if (disposed) return;
+        const message = getErrorMessage(error);
+        setStreamStatus('reconnecting');
+        setErrorMessage(message);
+        addLog(`Tick stream failed · ${message}.`, 'negative');
+      }
     };
 
-    const executeTrade = async (
-      contractType: 'DIGITOVER' | 'DIGITUNDER' | 'DIGITEVEN' | 'DIGITODD',
-      stakeAmount: number,
-      tradeBarrier: number | undefined,
-      entryDigit: number,
-      phaseAtEntry: BotPhase,
-      triggerStep?: number
-    ) => {
-      if (tradeInProgressRef.current || !botEnabledRef.current) return;
+    const executeTrade = async (digit: number, stake: number, tick: number) => {
+      const currentBot = botsRef.current[digit];
+      if (!masterRunningRef.current || !currentBot.enabled) return;
       if (!auth.wsUrl) {
-        setErrorMessage('Log in to your Deriv account before starting the bot.');
+        setErrorMessage('Log in to your Deriv account before starting the bots.');
         return;
       }
-      if (!Number.isFinite(stakeAmount) || stakeAmount <= 0) {
-        setErrorMessage('Stake must be greater than zero.');
-        return;
-      }
-      if (
-        (contractType === 'DIGITOVER' && tradeBarrier === 9) ||
-        (contractType === 'DIGITUNDER' && tradeBarrier === 0)
-      ) {
-        setErrorMessage(`Barrier ${tradeBarrier} is invalid for ${contractType}.`);
-        addLog(`BUY rejected · invalid ${contractType} barrier ${tradeBarrier}.`, 'negative');
+      if (!Number.isFinite(stake) || stake < 0.35) {
+        addLog(`Bot ${digit} trade skipped · stake must be at least $0.35.`, 'negative');
         return;
       }
 
-      const amount = Number(Math.max(0.35, stakeAmount).toFixed(2));
-      const tradeSettings = settingsRef.current;
-      const contractLabel = contractType;
-      tradeInProgressRef.current = true;
-      setTradeInProgress(true);
+      updateTradeCount(digit, 1);
       setErrorMessage(null);
-      addLog(
-        mode === 'kingsbviii'
-          ? `BUY ${contractLabel} · ${triggerStep === undefined ? '' : `cycle digit ${triggerStep}/4 · `}digit ${entryDigit} · stake $${amount.toFixed(2)}.`
-          : `BUY ${contractLabel} · digit ${entryDigit} · stake $${amount.toFixed(2)}.`
-      );
+      addLog(`Bot ${digit} · opening DIGITDIFF for digit ${digit} · tick ${tick} · stake $${stake.toFixed(2)}.`);
+      let finished = false;
+      let unsubscribeContract: (() => Promise<void>) | null = null;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        updateTradeCount(digit, -1);
+        if (unsubscribeContract) {
+          void unsubscribeContract().catch((error: unknown) => {
+            addLog(`Bot ${digit} contract stream close failed · ${getErrorMessage(error)}.`, 'negative');
+          });
+        }
+      };
 
-      let buyAccepted = false;
       try {
         const proposalResponse = await socket.send<ProposalResponse>({
           proposal: 1,
-          amount,
+          amount: stake,
           basis: 'stake',
-          contract_type: contractType,
+          contract_type: 'DIGITDIFF',
           currency: 'USD',
           duration: 1,
           duration_unit: 't',
-          underlying_symbol: tradeSettings.symbol,
-          ...(tradeBarrier === undefined ? {} : { barrier: String(tradeBarrier) }),
+          underlying_symbol: symbol,
+          barrier: String(digit),
         });
         const proposal = proposalResponse.proposal;
         if (!proposal?.id || !Number.isFinite(proposal.ask_price)) {
           throw new Error('Deriv did not return a valid proposal for the purchase.');
+        }
+        if (!masterRunningRef.current || !botsRef.current[digit].enabled) {
+          addLog(`Bot ${digit} entry cancelled · bot was stopped before purchase.`);
+          finish();
+          return;
         }
 
         const response = await socket.send<BuyResponse>({
@@ -314,10 +277,9 @@ export function MwechecheTerminal({
         });
         const contractId = response.buy?.contract_id;
         if (!contractId) throw new Error('Deriv did not return a contract ID for the purchase.');
-        buyAccepted = true;
+        addLog(`Bot ${digit} · DIGITDIFF contract #${contractId} opened.`, 'positive');
 
         let settled = false;
-        let unsubscribeContract: (() => Promise<void>) | null = null;
         const subscription = await socket.subscribe(
           { proposal_open_contract: 1, contract_id: contractId },
           (data) => {
@@ -331,440 +293,141 @@ export function MwechecheTerminal({
 
             settled = true;
             const result = Number(contract.profit ?? 0);
-            const won = Number.isFinite(result) && result > 0;
-            const nextProfit = profitRef.current + (Number.isFinite(result) ? result : 0);
+            const settledProfit = Number.isFinite(result) ? result : 0;
+            const nextProfit = profitRef.current + settledProfit;
             profitRef.current = nextProfit;
             setProfit(nextProfit);
+            updateBot(digit, { lastResult: settledProfit });
             addLog(
-              mode === 'kingsbviii'
-                ? `CONTRACT ${contractLabel} ${won ? 'WIN' : 'LOSS'} · #${contractId} · ${triggerStep === undefined ? '' : `cycle digit ${triggerStep}/4 · `}digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`
-                : `${contractLabel} ${won ? 'WIN' : 'LOSS'} · digit ${entryDigit} · stake $${amount.toFixed(2)} · P/L ${result >= 0 ? '+' : ''}$${result.toFixed(2)}.`,
-              won ? 'positive' : 'negative'
+              `Bot ${digit} ${settledProfit > 0 ? 'WIN' : 'LOSS'} · contract #${contractId} · P/L ${settledProfit >= 0 ? '+' : ''}$${settledProfit.toFixed(2)} · session ${nextProfit >= 0 ? '+' : ''}$${nextProfit.toFixed(2)}.`,
+              settledProfit > 0 ? 'positive' : 'negative'
             );
-            tradeInProgressRef.current = false;
-            setTradeInProgress(false);
 
-            if (mode !== 'kingsbviii') {
-              if (phaseAtEntry === 'main' && !won) {
-                phaseRef.current = 'recovery';
-                recoveryStakeRef.current = tradeSettings.baseStake;
-                setPhase('recovery');
-                setRecoveryStake(tradeSettings.baseStake);
-                addLog(`Phase 2 · next tick uses DIGITODD/DIGITEVEN · stake $${tradeSettings.baseStake.toFixed(2)}.`);
-              } else if (phaseAtEntry === 'recovery' && won) {
-                phaseRef.current = 'main';
-                recoveryStakeRef.current = tradeSettings.baseStake;
-                setPhase('main');
-                setRecoveryStake(tradeSettings.baseStake);
-                addLog(`Recovery WIN · stake reset to $${tradeSettings.baseStake.toFixed(2)} · Phase 1.`, 'positive');
-              } else if (phaseAtEntry === 'recovery') {
-                const nextStake = recoveryStakeRef.current * tradeSettings.multiplier;
-                recoveryStakeRef.current = nextStake;
-                setRecoveryStake(nextStake);
-                addLog(`Recovery LOSS · next stake $${nextStake.toFixed(2)}.`);
-              }
+            const { takeProfit: target, stopLoss: limit } = limitsRef.current;
+            if (masterRunningRef.current && target > 0 && nextProfit >= target) {
+              masterRunningRef.current = false;
+              setMasterRunning(false);
+              addLog(
+                `TAKE PROFIT reached · session P/L $${nextProfit.toFixed(2)} met TP $${target.toFixed(2)}. Master stopped; all bots halted from opening trades.`,
+                'positive'
+              );
+            } else if (masterRunningRef.current && limit > 0 && nextProfit <= -limit) {
+              masterRunningRef.current = false;
+              setMasterRunning(false);
+              addLog(
+                `STOP LOSS reached · session P/L $${nextProfit.toFixed(2)} reached SL -$${limit.toFixed(2)}. Master stopped; all bots halted from opening trades.`,
+                'negative'
+              );
             }
-
-            const target = tradeSettings.takeProfit;
-            const limit = tradeSettings.stopLoss;
-            if (target > 0 && nextProfit >= target) {
-              botEnabledRef.current = false;
-              setBotEnabled(false);
-              addLog(`TP reached · P/L $${nextProfit.toFixed(2)} · bot stopped.`, 'positive');
-            } else if (limit > 0 && nextProfit <= -limit) {
-              botEnabledRef.current = false;
-              setBotEnabled(false);
-              addLog(`SL reached · P/L $${nextProfit.toFixed(2)} · bot stopped.`, 'negative');
-            }
-
-            if (unsubscribeContract) {
-              void unsubscribeContract().catch((error: unknown) => {
-                addLog(`Contract stream close failed · ${getErrorMessage(error)}.`, 'negative');
-              });
-            }
-
+            finish();
           }
         );
         unsubscribeContract = subscription.unsubscribe;
         if (settled) await subscription.unsubscribe();
       } catch (error) {
         const message = getErrorMessage(error);
-        tradeInProgressRef.current = false;
-        setTradeInProgress(false);
-        if (mode !== 'kingsbviii') lossConfirmationCountRef.current = 0;
         setErrorMessage(message);
-        addLog(
-          `${buyAccepted ? 'Settlement stream failed' : 'BUY rejected'} · ${message}.`,
-          'negative'
-        );
+        addLog(`Bot ${digit} trade failed · ${message}.`, 'negative');
+        finish();
       }
     };
 
-    const startStream = async () => {
-      try {
-        await previousStreamTask;
-        const pendingForget = pendingTickForgetRef.current;
-        if (pendingForget) {
-          await pendingForget;
-          if (pendingTickForgetRef.current === pendingForget) pendingTickForgetRef.current = null;
-        }
-        if (disposed) return;
-
-        const subscription = await socket.subscribe({ ticks: symbol }, (data) => {
-          if (disposed || data.msg_type !== 'tick' || settingsRef.current.symbol !== symbol) return;
-          const tick = getParsedTick(data);
-          if (!tick || tick.symbol !== symbol) return;
-          const tickPipSize = tick.pipSize ?? pipSize;
-          const digit = getLastDigit(tick.quote, tickPipSize);
-          appendDigit(digit);
-          setLatestDigit(digit);
-          setLatestEpoch(tick.epoch);
-          const receivedAt = Date.now();
-          setLatestReceivedAt(receivedAt);
-          setNow(receivedAt);
-          tickCountRef.current += 1;
-          setTickCount(tickCountRef.current);
-          setStreamStatus('streaming');
-
-          if (!botEnabledRef.current) return;
-          const settings = settingsRef.current;
-          const sequenceMode =
-            mode === 'kingsbviii' &&
-            ((settings.direction === 'OVER' && settings.barrier >= 0 && settings.barrier <= 2) ||
-              (settings.direction === 'UNDER' && settings.barrier >= 1 && settings.barrier <= 9));
-          const onSequenceTriggerSide =
-            settings.direction === 'OVER' ? digit <= settings.barrier : digit >= settings.barrier;
-
-          if (mode === 'kingsbviii' && settings.ignoredDigits.includes(digit)) {
-            streakRef.current = 0;
-            armedRef.current = false;
-            addLog(`Digit ${digit} · ignored by Skip/Ignore filter.`);
-            return;
-          }
-
-          if (sequenceMode && phaseRef.current === 'main') {
-            if (onSequenceTriggerSide) {
-              lossConfirmationCountRef.current += 1;
-              const shouldBuy = !cycleContractPlacedRef.current && !tradeInProgressRef.current;
-              const side = settings.direction === 'OVER' ? 'Under' : 'Over';
-              const confirmationCount = lossConfirmationCountRef.current;
-              if (confirmationCount < 4) {
-                addLog(
-                  `Loss cycle open · ${confirmationCount}/4 ${side.toLowerCase()}-side digit${confirmationCount === 1 ? '' : 's'} · digit ${digit}.`,
-                  'neutral'
-                );
-              }
-              if (confirmationCount === 4) {
-                lossConfirmationCountRef.current = 0;
-                cycleContractPlacedRef.current = false;
-                addLog(
-                  `LOSS · cycle closed at 4/4 ${side.toLowerCase()}-side digits · counter reset to 0/4 · flat stake $${settings.baseStake.toFixed(2)}.`,
-                  'negative'
-                );
-              }
-              if (shouldBuy) {
-                cycleContractPlacedRef.current = true;
-                const contractType = settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-                void executeTrade(
-                  contractType,
-                  settings.baseStake,
-                  settings.barrier,
-                  digit,
-                  'main',
-                  confirmationCount
-                );
-              } else if (confirmationCount === 1 && tradeInProgressRef.current) {
-                addLog('Contract entry skipped · another Deriv contract is still open.');
-              }
-            } else {
-              const interruptedCount = lossConfirmationCountRef.current;
-              if (interruptedCount > 0) {
-                addLog(
-                  `WIN · loss cycle closed at ${interruptedCount}/4 · digit ${digit} returned to the ${settings.direction === 'OVER' ? 'over' : 'under'} side · counter reset to 0/4 · flat stake $${settings.baseStake.toFixed(2)}.`,
-                  'positive'
-                );
-              }
-              lossConfirmationCountRef.current = 0;
-              cycleContractPlacedRef.current = false;
-            }
-            return;
-          }
-
-          if (tradeInProgressRef.current) return;
-
-          if (phaseRef.current === 'recovery') {
-            const contractType = digit % 2 === 0 ? 'DIGITEVEN' : 'DIGITODD';
-            addLog(`Recovery · digit ${digit} ${digit % 2 === 0 ? 'EVEN' : 'ODD'}.`);
-            void executeTrade(
-              contractType,
-              recoveryStakeRef.current,
-              undefined,
-              digit,
-              'recovery'
-            );
-            return;
-          }
-
-          const onChosenSide =
-            settings.direction === 'OVER' ? digit > settings.barrier : digit < settings.barrier;
-          if (onChosenSide) {
-            if (armedRef.current) {
-              addLog(`Digit ${digit} · streak ${settings.streak}/${settings.streak} · confirmation pending.`);
-              return;
-            }
-            streakRef.current += 1;
-            addLog(`Digit ${digit} · ${settings.direction} streak ${streakRef.current}/${settings.streak}.`);
-            if (streakRef.current >= settings.streak) {
-              armedRef.current = true;
-              addLog(`Digit ${digit} · streak ${settings.streak}/${settings.streak} · waiting for 1 opposite-side confirmation.`);
-            }
-            return;
-          }
-
-          if (armedRef.current) {
-            const contractType = settings.direction === 'OVER' ? 'DIGITOVER' : 'DIGITUNDER';
-            addLog(`Digit ${digit} · confirmation ✓ · ${settings.direction} ${settings.streak}/${settings.streak}.`, 'positive');
-            streakRef.current = 0;
-            armedRef.current = false;
-            void executeTrade(
-              contractType,
-              settings.baseStake,
-              settings.barrier,
-              digit,
-              'main'
-            );
-          } else if (streakRef.current > 0) {
-            addLog(`Digit ${digit} · streak ${streakRef.current}/${settings.streak} → 0 (break).`);
-            streakRef.current = 0;
-          }
-        });
-        if (disposed) {
-          await subscription.unsubscribe();
-          return;
-        }
-        unsubscribe = subscription.unsubscribe;
-        setStreamStatus(tickCountRef.current > 0 ? 'streaming' : 'connected');
-        const tickCountAtHistoryRequest = tickCountRef.current;
-        void socket.send<TicksHistoryResponse>({
-          ticks_history: symbol,
-          end: 'latest',
-          count: 100,
-          style: 'ticks',
-        }).then((history) => {
-          if (
-            disposed ||
-            settingsRef.current.symbol !== symbol ||
-            tickCountRef.current !== tickCountAtHistoryRequest
-          ) return;
-          digitWindowRef.current = (history.history?.prices ?? [])
-            .map((price) => getLastDigit(price, pipSize))
-            .slice(-100);
-          setDigits(digitWindowRef.current);
-        }).catch((error: unknown) => {
-          if (disposed) return;
-          const message = getErrorMessage(error);
-          setErrorMessage(`Tick history unavailable: ${message}`);
-          addLog(`Tick history unavailable · ${message}.`, 'negative');
-        });
-      } catch (error) {
-        if (disposed) return;
-        const message = getErrorMessage(error);
-        setStreamStatus('reconnecting');
-        setErrorMessage(message);
-        addLog(`Tick stream failed · ${message}.`, 'negative');
-      }
-    };
-
-    const streamTask = startStream();
-    streamTaskRef.current = streamTask;
+    void startStream();
     return () => {
       disposed = true;
       if (unsubscribe) {
-        pendingTickForgetRef.current = unsubscribe();
+        void unsubscribe().catch((error: unknown) => {
+          addLog(`Tick stream close failed · ${getErrorMessage(error)}.`, 'negative');
+        });
       }
       setStreamStatus('reconnecting');
     };
-  }, [addLog, auth.wsUrl, isConnected, mainSymbolPipSize, mode, symbol, ws]);
+  }, [
+    addLog,
+    auth.wsUrl,
+    isActive,
+    isConnected,
+    pipSizes,
+    symbol,
+    updateBot,
+    updateTradeCount,
+    ws,
+  ]);
 
-  const scanSignals = async () => {
-    if (!ws || !isConnected) {
-      setErrorMessage('The Deriv WebSocket is not connected yet.');
+  const startOrStop = () => {
+    if (masterRunningRef.current) {
+      masterRunningRef.current = false;
+      setMasterRunning(false);
+      addLog('Master stopped · bots will not open new trades.');
       return;
     }
-    setScanBusy(true);
-    setSignals([]);
-    setErrorMessage(null);
-    try {
-      const results = await Promise.all(
-        VOLATILITY_SYMBOLS.map(async (candidate) => {
-          const marketPipSize = mainSymbolPipSize.get(candidate);
-          if (marketPipSize === undefined) {
-            throw new Error(`Precision metadata is unavailable for ${candidate}.`);
-          }
-          const history = await ws.send<TicksHistoryResponse>({
-            ticks_history: candidate,
-            end: 'latest',
-            count: 100,
-            style: 'ticks',
-          });
-          const decimals = pipSizeFromPip(marketPipSize);
-          const observedDigits = (history.history?.prices ?? []).map((price) =>
-            getLastDigit(price, decimals)
-          );
-          if (observedDigits.length !== 100) {
-            throw new Error(`${candidate} returned ${observedDigits.length} of 100 requested ticks.`);
-          }
-
-          const digitPercentages = Array.from({ length: 10 }, (_, digit) =>
-            (observedDigits.filter((observedDigit) => observedDigit === digit).length / 100) * 100
-          );
-          const lowDigitPercentages = digitPercentages.slice(0, 3);
-          const highDigitPercentages = digitPercentages.slice(7, 10);
-          const candidates: Signal[] = [];
-          if (lowDigitPercentages.every((percentage) => percentage < 10)) {
-            candidates.push({
-              symbol: candidate,
-              direction: 'OVER',
-              rareGroupPercent: Math.max(...lowDigitPercentages),
-            });
-          }
-          if (highDigitPercentages.every((percentage) => percentage < 10)) {
-            candidates.push({
-              symbol: candidate,
-              direction: 'UNDER',
-              rareGroupPercent: Math.max(...highDigitPercentages),
-            });
-          }
-          return candidates;
-        })
-      );
-      setSignals(results.flat());
-      if (results.every((result) => result.length === 0)) {
-        addLog('Signal scan complete · no market has each target digit below 10%.');
-      } else {
-        addLog(`Signal scan complete · ${results.flat().length} recommendation(s).`, 'positive');
-      }
-    } catch (error) {
-      const message = getErrorMessage(error);
-      setErrorMessage(`Signal scan failed: ${message}`);
-      addLog(`Signal scan failed: ${message}`, 'negative');
-    } finally {
-      setScanBusy(false);
-    }
-  };
-
-  const startOrStopBot = () => {
-    if (botEnabled) {
-      botEnabledRef.current = false;
-      setBotEnabled(false);
-      streakRef.current = 0;
-      armedRef.current = false;
-      lossConfirmationCountRef.current = 0;
-      addLog('Bot stopped.');
+    if (!isConnected || !ws) {
+      setErrorMessage('Wait for the Deriv WebSocket connection before starting.');
       return;
     }
-    const parsedStake = Number(baseStake);
-    const parsedMultiplier = Number(multiplier);
     if (!auth.wsUrl) {
-      setErrorMessage('Log in to your Deriv account before starting the bot.');
+      setErrorMessage('Log in to your Deriv account before starting the bots.');
       return;
     }
-    if (
-      !Number.isFinite(parsedStake) ||
-      parsedStake < (mode === 'kingsbviii' ? 0.35 : Number.MIN_VALUE)
-    ) {
-      setErrorMessage(
-        mode === 'kingsbviii'
-          ? 'Enter a base stake of at least $0.35.'
-          : 'Enter a valid base stake greater than zero.'
-      );
+    if (activeTradesRef.current > 0) {
+      setErrorMessage('Wait for open bot contracts to settle before starting a new session.');
       return;
     }
-    if (mode !== 'kingsbviii' && (!Number.isFinite(parsedMultiplier) || parsedMultiplier <= 0)) {
-      setErrorMessage('Enter a valid martingale multiplier greater than zero.');
+    const enabledBots = botsRef.current.filter((bot) => bot.enabled);
+    if (enabledBots.length === 0) {
+      setErrorMessage('Enable at least one bot before starting.');
       return;
     }
-    if (
-      mode === 'kingsbviii' &&
-      !/^\s*(?:[0-9]\s*(?:,\s*[0-9]\s*)*)?$/.test(ignoredDigits)
-    ) {
-      setErrorMessage('Skip/Ignore digits must be single digits from 0 to 9, separated by commas.');
+    if (enabledBots.some((bot) => !Number.isFinite(Number(bot.stake)) || Number(bot.stake) < 0.35)) {
+      setErrorMessage('Each enabled bot needs a valid stake of at least $0.35.');
       return;
     }
-    if (
-      !Number.isInteger(barrier) ||
-      (direction === 'OVER' &&
-        (mode === 'kingsbviii' ? barrier < 0 || barrier > 2 : barrier < 0 || barrier > 8)) ||
-      (direction === 'UNDER' && (barrier < 1 || barrier > 9))
-    ) {
-      setErrorMessage(
-        `Enter a valid ${direction} barrier (${
-          direction === 'OVER' ? (mode === 'kingsbviii' ? '0–2' : '0–8') : '1–9'
-        }).`
-      );
+    const target = Number(takeProfit);
+    const limit = Number(stopLoss);
+    if (!Number.isFinite(target) || target < 0 || !Number.isFinite(limit) || limit < 0) {
+      setErrorMessage('Take Profit and Stop Loss must be zero or greater.');
       return;
     }
-    if (!Number.isInteger(streak) || streak < 1) {
-      setErrorMessage('Enter a whole-number streak count of at least 1.');
-      return;
-    }
+
+    profitRef.current = 0;
+    setProfit(0);
     setErrorMessage(null);
-    phaseRef.current = 'main';
-    setPhase('main');
-    recoveryStakeRef.current = parsedStake;
-    setRecoveryStake(parsedStake);
-    streakRef.current = 0;
-    armedRef.current = false;
-    lossConfirmationCountRef.current = 0;
-    botEnabledRef.current = true;
-    setBotEnabled(true);
+    masterRunningRef.current = true;
+    setMasterRunning(true);
     addLog(
-      mode === 'kingsbviii'
-        ? `Bot started on ${symbol}: ${direction} ${barrier} · base stake $${parsedStake.toFixed(2)}.`
-        : `Bot started on ${symbol}: ${direction}, barrier ${barrier}, streak ${streak}.`
+      `Master started on ${symbol} · ${enabledBots.length} bot${enabledBots.length === 1 ? '' : 's'} enabled · TP $${target.toFixed(2)} · SL $${limit.toFixed(2)}.`,
+      'positive'
     );
   };
 
-  const applySignal = (signal: Signal) => {
-    if (botEnabled || tradeInProgress) return;
-    onSymbolChange(signal.symbol);
-    setDirection(signal.direction);
-    if (signal.direction === 'OVER' && barrier === 9) setBarrier(8);
-    if (signal.direction === 'UNDER' && barrier === 0) setBarrier(1);
-    setSignals([]);
-    addLog(`Applied ${signal.symbol} ${signal.direction} signal · tick stream switching.`, 'positive');
+  const setThreshold = (field: 'takeProfit' | 'stopLoss', value: string) => {
+    if (field === 'takeProfit') setTakeProfit(value);
+    else setStopLoss(value);
+    limitsRef.current = {
+      ...limitsRef.current,
+      [field]: value === '' ? 0 : Number(value),
+    };
   };
 
-  const digitCounts = useMemo(
-    () => Array.from({ length: 10 }, (_, digit) => digits.filter((value) => value === digit).length),
-    [digits]
-  );
-  const lastTickAge =
-    latestReceivedAt === null ? null : Math.max(0, Math.floor((now - latestReceivedAt) / 1000));
-  const selectedMarketName =
-    symbols.find((item) => item.underlying_symbol === symbol)?.underlying_symbol_name ?? symbol;
   const statusText = !isConnected
     ? 'Reconnecting'
     : streamStatus === 'streaming'
       ? 'Connected · Live'
       : 'Connected';
+  const selectedMarketName =
+    symbols.find((item) => item.underlying_symbol === symbol)?.underlying_symbol_name ?? symbol;
+  const netTone = profit >= 0 ? 'text-emerald-400' : 'text-red-400';
 
   return (
     <section className="mx-auto w-full max-w-7xl px-3 py-3 sm:px-4 sm:py-5">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary">Burnitor Trader</p>
-          <h2 className="text-xl font-bold text-foreground sm:text-2xl">
-            {mode === 'kingsbviii' ? 'kingsbviii Trading Terminal' : 'Mwecheche Trading Terminal'}
-          </h2>
+          <h2 className="text-xl font-bold text-foreground sm:text-2xl">Mwecheche · DIFFERS Bots</h2>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3 py-1.5 text-sm">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                isConnected ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
-              }`}
-            />
+            <span className={`h-2 w-2 rounded-full ${isConnected ? 'bg-emerald-400' : 'animate-pulse bg-amber-400'}`} />
             {statusText}
           </span>
           <span className="rounded-full border border-border bg-card px-3 py-1.5 text-sm text-muted-foreground">
@@ -779,20 +442,16 @@ export function MwechecheTerminal({
           <p className="mt-1 truncate font-semibold text-foreground">{selectedMarketName}</p>
         </div>
         <div className="rounded-xl border border-border bg-card p-3">
-          <p className="text-xs text-muted-foreground">Live ticks received</p>
+          <p className="text-xs text-muted-foreground">Ticks received</p>
           <p className="mt-1 font-semibold tabular-nums text-primary">{tickCount.toLocaleString()}</p>
         </div>
         <div className="rounded-xl border border-border bg-card p-3">
-          <p className="text-xs text-muted-foreground">Latest tick</p>
-          <p className="mt-1 font-semibold tabular-nums text-foreground">
-            {latestEpoch === null ? 'Waiting' : formatClock(latestEpoch)}
-          </p>
+          <p className="text-xs text-muted-foreground">Latest digit</p>
+          <p className="mt-1 font-semibold tabular-nums text-foreground">{latestDigit ?? '--'}</p>
         </div>
         <div className="rounded-xl border border-border bg-card p-3">
-          <p className="text-xs text-muted-foreground">Tick age</p>
-          <p className="mt-1 font-semibold tabular-nums text-foreground">
-            {lastTickAge === null ? '--' : `${lastTickAge}s`}
-          </p>
+          <p className="text-xs text-muted-foreground">Open contracts</p>
+          <p className="mt-1 font-semibold tabular-nums text-foreground">{activeTrades}</p>
         </div>
       </div>
 
@@ -802,271 +461,184 @@ export function MwechecheTerminal({
         </div>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.1fr)_minmax(360px,0.9fr)]">
-        <div className="space-y-4">
-          <section className="rounded-xl border border-border bg-card p-4">
-            <div className="flex flex-wrap items-end justify-between gap-3">
-              <div>
-                <p className="text-xs uppercase tracking-wider text-muted-foreground">Live last digit</p>
-                <p className="mt-1 text-5xl font-black tabular-nums text-primary">
-                  {latestDigit ?? '--'}
-                </p>
-              </div>
-              <div className="text-right text-sm text-muted-foreground">
-                <p>{symbol}</p>
-                <p>{latestEpoch === null ? 'No tick received' : formatClock(latestEpoch)}</p>
-              </div>
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(320px,0.65fr)]">
+        <section className="rounded-xl border border-border bg-card p-4">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-semibold text-foreground">Bot 0–9 per-tick engine</h3>
+              <p className="text-xs text-muted-foreground">
+                Every tick routes its last digit to the matching bot for a one-tick DIGITDIFF contract.
+              </p>
             </div>
-            <div className="mt-4">
-              <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-foreground">Recent digits</h3>
-                <span className="text-xs text-muted-foreground">Last {digits.length} ticks</span>
-              </div>
-              <div className="flex min-h-9 flex-wrap gap-1.5" aria-label="Recent tick digits">
-                {digits.slice(-30).map((digit, index) => (
-                  <span
-                    key={`${index}-${digit}`}
-                    className={`grid h-8 w-8 place-items-center rounded-md text-sm font-bold ${
-                      digit === latestDigit
-                        ? 'bg-primary text-black'
-                        : 'bg-background text-foreground'
-                    }`}
-                  >
-                    {digit}
-                  </span>
-                ))}
-                {digits.length === 0 && <span className="text-sm text-muted-foreground">Waiting for history...</span>}
-              </div>
-            </div>
-            <div className="mt-4">
-              <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-foreground">Digit distribution</h3>
-                <span className="text-xs text-muted-foreground">Last 100 ticks</span>
-              </div>
-              <div className="grid grid-cols-5 gap-x-3 gap-y-2 sm:grid-cols-10">
-                {digitCounts.map((count, digit) => {
-                  const percentage = digits.length ? (count / digits.length) * 100 : 0;
-                  return (
-                    <div key={digit} className="min-w-0">
-                      <div className="mb-1 flex justify-between text-xs">
-                        <span className="font-semibold text-foreground">{digit}</span>
-                        <span className="text-muted-foreground">{percentage.toFixed(0)}%</span>
-                      </div>
-                      <div className="h-1.5 overflow-hidden rounded-full bg-background">
-                        <div
-                          className="h-full rounded-full bg-primary transition-[width]"
-                          style={{ width: `${percentage}%` }}
-                        />
+            <label className="min-w-52 space-y-1 text-xs text-muted-foreground">
+              Market
+              <select
+                className="h-10 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground disabled:opacity-60"
+                value={symbol}
+                disabled={masterRunning || activeTrades > 0 || symbolLockedByOtherMode}
+                onChange={(event) => onSymbolChange(event.target.value)}
+              >
+                {symbols.length > 0
+                  ? symbols.map((item) => (
+                      <option key={item.underlying_symbol} value={item.underlying_symbol}>
+                        {item.underlying_symbol_name}
+                      </option>
+                    ))
+                  : VOLATILITY_SYMBOLS.map((item) => (
+                      <option key={item} value={item}>{item}</option>
+                    ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {bots.map((bot) => {
+              const isHit = latestDigit === bot.digit && latestEpoch !== null;
+              const status = !bot.enabled
+                ? 'Disabled'
+                : masterRunning
+                  ? tradeCounts[bot.digit] > 0
+                    ? `Trading · ${tradeCounts[bot.digit]} open`
+                    : 'Live · waiting for hit'
+                  : 'Paused';
+              return (
+                <article
+                  key={bot.digit}
+                  className={`rounded-lg border p-3 transition-colors ${
+                    isHit ? 'border-primary bg-primary/10' : 'border-border bg-background'
+                  }`}
+                  aria-label={`Bot ${bot.digit}, assigned digit ${bot.digit}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className={`grid h-8 w-8 place-items-center rounded-full text-sm font-bold ${
+                        isHit ? 'bg-primary text-black' : 'bg-card text-foreground'
+                      }`}>
+                        {bot.digit}
+                      </span>
+                      <div>
+                        <h4 className="text-sm font-semibold text-foreground">Bot {bot.digit}</h4>
+                        <p className="text-xs text-muted-foreground">Assigned digit {bot.digit}</p>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-          </section>
-
-          <section className="rounded-xl border border-border bg-card p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="font-semibold text-foreground">Trade log</h3>
-                <p className="text-xs text-muted-foreground">Bot activity and contract settlement updates</p>
-              </div>
-              <div className="text-sm text-muted-foreground">
-                Net P/L <span className={profit >= 0 ? 'font-semibold text-emerald-400' : 'font-semibold text-red-400'}>
-                  {profit >= 0 ? '+' : ''}${profit.toFixed(2)}
-                </span>
-              </div>
-            </div>
-            <div className="h-48 space-y-2 overflow-y-auto rounded-lg bg-background p-3" aria-live="polite">
-              {log.length === 0 ? (
-                <p className="text-sm text-muted-foreground">Trade activity will appear here.</p>
-              ) : (
-                log.map((entry) => (
-                  <div key={entry.id} className="flex gap-2 text-sm">
-                    <time className="shrink-0 text-xs tabular-nums text-muted-foreground">{entry.time}</time>
-                    <span
-                      className={
-                        entry.tone === 'positive'
-                          ? 'text-emerald-400'
-                          : entry.tone === 'negative'
-                            ? 'text-red-400'
-                            : 'text-foreground'
-                      }
-                    >
-                      {entry.text}
-                    </span>
+                    <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        checked={bot.enabled}
+                        onChange={(event) => updateBot(bot.digit, { enabled: event.target.checked })}
+                        aria-label={`Enable Bot ${bot.digit}`}
+                        className="accent-primary"
+                      />
+                      Enabled
+                    </label>
                   </div>
-                ))
-              )}
-            </div>
-          </section>
-        </div>
+                  <div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                    <label className="text-muted-foreground">
+                      Stake ($)
+                      <input
+                        type="number"
+                        min="0.35"
+                        step="0.01"
+                        value={bot.stake}
+                        disabled={masterRunning}
+                        onChange={(event) => updateBot(bot.digit, { stake: event.target.value })}
+                        aria-label={`Bot ${bot.digit} stake`}
+                        className="mt-1 h-8 w-full rounded-md border border-border bg-card px-2 text-sm text-foreground disabled:opacity-60"
+                      />
+                    </label>
+                    <div>
+                      <span className="text-muted-foreground">Live status</span>
+                      <p className={`mt-2 font-semibold ${isHit ? 'text-primary' : 'text-foreground'}`}>
+                        {isHit ? 'HIT NOW' : status}
+                      </p>
+                    </div>
+                    <p className="text-muted-foreground">
+                      Digit hits <span className="font-semibold tabular-nums text-foreground">{bot.hits}</span>
+                    </p>
+                    <p className="text-muted-foreground">
+                      Last P/L{' '}
+                      <span className={`font-semibold tabular-nums ${
+                        bot.lastResult === null ? 'text-foreground' : bot.lastResult >= 0 ? 'text-emerald-400' : 'text-red-400'
+                      }`}>
+                        {bot.lastResult === null
+                          ? '--'
+                          : `${bot.lastResult >= 0 ? '+' : ''}$${bot.lastResult.toFixed(2)}`}
+                      </span>
+                    </p>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
 
         <div className="space-y-4">
           <section className="rounded-xl border border-border bg-card p-4">
-            <div className="mb-4 flex items-center justify-between gap-3">
+            <div className="mb-4 flex items-start justify-between gap-3">
               <div>
-                <h3 className="font-semibold text-foreground">Bot controls</h3>
+                <h3 className="font-semibold text-foreground">Session controls</h3>
                 <p className="text-xs text-muted-foreground">
-                  {mode === 'kingsbviii'
-                    ? 'Over/Under · 4-digit cycle · Flat Base Stake'
-                    : phase === 'main'
-                      ? 'Phase 1 · Over/Under entry'
-                      : 'Phase 2 · Even/Odd recovery'}
-                  {tradeInProgress ? ' · Contract settling' : ''}
+                  {masterRunning ? 'Master running · enabled bots trade on every matching tick.' : 'Master stopped · no new trades will open.'}
                 </p>
               </div>
-              <span className="rounded-full bg-background px-2.5 py-1 text-xs font-medium text-primary">
-                {mode === 'kingsbviii' ? 'FLAT STAKE' : phase === 'main' ? 'MAIN' : 'RECOVERY'}
+              <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${
+                masterRunning ? 'bg-emerald-500/15 text-emerald-400' : 'bg-background text-muted-foreground'
+              }`}>
+                {masterRunning ? 'RUNNING' : 'STOPPED'}
               </span>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1 text-xs text-muted-foreground">
-                Volatility market
-                <select
-                  className="h-10 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground disabled:opacity-60"
-                  value={symbol}
-                  disabled={botEnabled || tradeInProgress || symbolLockedByOtherMode}
-                  onChange={(event) => onSymbolChange(event.target.value)}
-                >
-                  {symbols.length > 0
-                    ? symbols.map((item) => (
-                        <option key={item.underlying_symbol} value={item.underlying_symbol}>
-                          {item.underlying_symbol_name}
-                        </option>
-                      ))
-                    : VOLATILITY_SYMBOLS.map((item) => (
-                        <option key={item} value={item}>{item}</option>
-                      ))}
-                </select>
-              </label>
-              <label className="space-y-1 text-xs text-muted-foreground">
-                Main mode
-                <select
-                  className="h-10 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground disabled:opacity-60"
-                  value={direction}
-                  disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => {
-                    const nextDirection = event.target.value as Direction;
-                    setDirection(nextDirection);
-                    if (
-                      nextDirection === 'OVER' &&
-                      (mode === 'kingsbviii' ? barrier < 0 || barrier > 2 : barrier === 9)
-                    ) {
-                      setBarrier(mode === 'kingsbviii' ? 2 : 8);
-                    }
-                    if (nextDirection === 'UNDER') {
-                      if (mode === 'kingsbviii') setBarrier(8);
-                      else if (barrier === 0) setBarrier(1);
-                    }
-                  }}
-                >
-                  <option value="OVER">OVER</option>
-                  <option value="UNDER">UNDER</option>
-                </select>
-              </label>
-              {mode === 'kingsbviii' && (
-                <label className="space-y-1 text-xs text-muted-foreground">
-                  Skip/Ignore digits (comma-separated)
-                  <input
-                    className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                    type="text"
-                    inputMode="numeric"
-                    placeholder="e.g. 1, 4, 7"
-                    value={ignoredDigits}
-                    disabled={botEnabled || tradeInProgress}
-                    onChange={(event) => setIgnoredDigits(event.target.value)}
-                  />
-                </label>
-              )}
-              <label className="space-y-1 text-xs text-muted-foreground">
-                Barrier ({direction === 'OVER' ? (mode === 'kingsbviii' ? '0–2' : '0–8') : '1–9'})
+                Take Profit (TP, $)
                 <input
-                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
                   type="number"
-                  min={direction === 'OVER' ? (mode === 'kingsbviii' ? '0' : '0') : '1'}
-                  max={direction === 'OVER' ? (mode === 'kingsbviii' ? '2' : '8') : '9'}
-                  step="1"
-                  value={barrier}
-                  disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => {
-                    const min = direction === 'OVER' ? (mode === 'kingsbviii' ? 1 : 0) : 1;
-                    const max = direction === 'OVER' ? (mode === 'kingsbviii' ? 2 : 8) : 9;
-                    setBarrier(Math.max(min, Math.min(max, Math.trunc(Number(event.target.value)))));
-                  }}
-                />
-              </label>
-              {mode !== 'kingsbviii' && (
-                <label className="space-y-1 text-xs text-muted-foreground">
-                  Streak count
-                  <input
-                    className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                    type="number" min="1" step="1" value={streak}
-                    disabled={botEnabled || tradeInProgress}
-                    onChange={(event) => setStreak(Math.max(1, Number(event.target.value)))}
-                  />
-                </label>
-              )}
-              <label className="space-y-1 text-xs text-muted-foreground">
-                Base stake ($)
-                <input
-                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                  type="number" min="0.35" step="0.01" value={baseStake}
-                  disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => setBaseStake(event.target.value)}
-                />
-              </label>
-              {mode !== 'kingsbviii' && (
-                <label className="space-y-1 text-xs text-muted-foreground">
-                  Martingale multiplier
-                  <input
-                    className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                    type="number" min="0.01" step="0.01" value={multiplier}
-                    disabled={botEnabled || tradeInProgress}
-                    onChange={(event) => setMultiplier(event.target.value)}
-                  />
-                </label>
-              )}
-              <label className="space-y-1 text-xs text-muted-foreground">
-                Take profit ($)
-                <input
-                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                  type="number" min="0" step="0.01" value={takeProfit}
-                  disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => setTakeProfit(event.target.value)}
+                  min="0"
+                  step="0.01"
+                  value={takeProfit}
+                  disabled={masterRunning}
+                  onChange={(event) => setThreshold('takeProfit', event.target.value)}
+                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground disabled:opacity-60"
                 />
               </label>
               <label className="space-y-1 text-xs text-muted-foreground">
-                Stop loss ($)
+                Stop Loss (SL, $)
                 <input
-                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground"
-                  type="number" min="0" step="0.01" value={stopLoss}
-                  disabled={botEnabled || tradeInProgress}
-                  onChange={(event) => setStopLoss(event.target.value)}
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={stopLoss}
+                  disabled={masterRunning}
+                  onChange={(event) => setThreshold('stopLoss', event.target.value)}
+                  className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm text-foreground disabled:opacity-60"
                 />
               </label>
             </div>
 
-            <div className="mt-3 flex items-center justify-between rounded-lg bg-background px-3 py-2 text-sm">
-              <span className="text-muted-foreground">
-                {mode === 'kingsbviii' ? 'Flat stake' : 'Next recovery stake'}
-              </span>
-              <span className="font-semibold tabular-nums text-primary">
-                ${(mode === 'kingsbviii' ? Number(baseStake) : recoveryStake).toFixed(2)}
-              </span>
+            <div className="mt-3 rounded-lg bg-background px-3 py-3">
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted-foreground">Session net P/L</span>
+                <span className={`font-bold tabular-nums ${netTone}`}>
+                  {profit >= 0 ? '+' : ''}${profit.toFixed(2)}
+                </span>
+              </div>
+              <div className="mt-2 flex items-center justify-between text-xs text-muted-foreground">
+                <span>TP: {Number(takeProfit || 0).toFixed(2)}</span>
+                <span>SL: -{Number(stopLoss || 0).toFixed(2)}</span>
+              </div>
             </div>
+
             <button
               type="button"
-              onClick={startOrStopBot}
-              disabled={!isConnected || (tradeInProgress && !botEnabled)}
+              onClick={startOrStop}
+              disabled={!isConnected || (activeTrades > 0 && !masterRunning)}
               className={`mt-4 h-11 w-full rounded-lg font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                botEnabled
+                masterRunning
                   ? 'border border-red-500/50 bg-red-500/10 text-red-300 hover:bg-red-500/20'
                   : 'bg-primary text-black hover:bg-amber-400'
               }`}
             >
-              {botEnabled ? 'Stop Bot' : tradeInProgress ? 'Trade settling...' : 'Start Bot'}
+              {masterRunning ? 'Stop All Bots' : activeTrades > 0 ? 'Waiting for open trades...' : 'Start All Bots'}
             </button>
             {!auth.wsUrl && (
               <p className="mt-2 text-xs text-amber-300">Log in to your Deriv account to enable bot trading.</p>
@@ -1074,48 +646,60 @@ export function MwechecheTerminal({
           </section>
 
           <section className="rounded-xl border border-border bg-card p-4">
-            <div className="mb-3 flex items-start justify-between gap-3">
+            <div className="mb-3 flex items-center justify-between gap-2">
               <div>
-                <h3 className="font-semibold text-foreground">Signal 🚦</h3>
+                <h3 className="font-semibold text-foreground">Live tick digits</h3>
                 <p className="text-xs text-muted-foreground">
-                  Scans each digit's share of the last 100 ticks on every listed volatility index.
+                  {latestEpoch === null ? 'Waiting for tick data' : `Latest tick · ${formatClock(latestEpoch)}`}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={scanSignals}
-                disabled={!isConnected || scanBusy}
-                className="shrink-0 rounded-md bg-primary px-3 py-2 text-sm font-semibold text-black disabled:opacity-50"
-              >
-                {scanBusy ? 'Scanning...' : 'Signal 🚦'}
-              </button>
+              <span className="text-3xl font-black tabular-nums text-primary">{latestDigit ?? '--'}</span>
             </div>
-            {signals.length > 0 ? (
-              <div className="max-h-44 space-y-2 overflow-y-auto">
-                {signals.map((signal, index) => (
-                  <div key={`${signal.symbol}-${signal.direction}-${index}`} className="flex items-center justify-between gap-2 rounded-lg bg-background px-3 py-2">
-                    <div>
-                      <p className="text-sm font-semibold text-foreground">{signal.symbol} · {signal.direction}</p>
-                      <p className="text-xs text-muted-foreground">
-                        Digits {signal.direction === 'OVER' ? '0–2' : '7–9'} each &lt;10% · max {signal.rareGroupPercent.toFixed(1)}%
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => applySignal(signal)}
-                      disabled={botEnabled || tradeInProgress}
-                      className="rounded-md border border-primary/50 px-2.5 py-1.5 text-xs font-semibold text-primary disabled:opacity-50"
-                    >
-                      Apply
-                    </button>
-                  </div>
-                ))}
+            <div className="flex min-h-8 flex-wrap gap-1.5" aria-label="Recent tick digits">
+              {digits.slice(-30).map((digit, index) => (
+                <span
+                  key={`${index}-${digit}`}
+                  className={`grid h-7 w-7 place-items-center rounded-md text-xs font-bold ${
+                    digit === latestDigit ? 'bg-primary text-black' : 'bg-background text-foreground'
+                  }`}
+                >
+                  {digit}
+                </span>
+              ))}
+              {digits.length === 0 && <span className="text-sm text-muted-foreground">Waiting for ticks...</span>}
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-border bg-card p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <div>
+                <h3 className="font-semibold text-foreground">Bot activity log</h3>
+                <p className="text-xs text-muted-foreground">Tick hits, trade results, and TP/SL events</p>
               </div>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                {scanBusy ? 'Analyzing volatility indices...' : 'No scan results yet.'}
-              </p>
-            )}
+              <span className={`text-sm font-semibold tabular-nums ${netTone}`}>
+                {profit >= 0 ? '+' : ''}${profit.toFixed(2)}
+              </span>
+            </div>
+            <div className="h-56 space-y-2 overflow-y-auto rounded-lg bg-background p-3" aria-live="polite">
+              {log.length === 0 ? (
+                <p className="text-sm text-muted-foreground">Bot activity will appear here.</p>
+              ) : (
+                log.map((entry) => (
+                  <div key={entry.id} className="flex gap-2 text-sm">
+                    <time className="shrink-0 text-xs tabular-nums text-muted-foreground">{entry.time}</time>
+                    <span className={
+                      entry.tone === 'positive'
+                        ? 'text-emerald-400'
+                        : entry.tone === 'negative'
+                          ? 'text-red-400'
+                          : 'text-foreground'
+                    }>
+                      {entry.text}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
           </section>
         </div>
       </div>
