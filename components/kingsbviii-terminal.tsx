@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   getAuthInfo,
   getWebSocketOTP,
+  isDerivApiError,
   refreshAccessToken,
   useDerivWS,
 } from '@deriv/core';
@@ -149,9 +150,8 @@ function evaluateSetups(
   histories: Map<KingsbviiiSymbol, DigitSample[]>,
   symbols: KingsbviiiSymbol[],
   blockedUntil: Map<string, number>,
-  marketTickCounts: Map<KingsbviiiSymbol, number>,
-  preferredSymbol?: KingsbviiiSymbol
-): { setup: Setup | null; hasTie: boolean } {
+  marketTickCounts: Map<KingsbviiiSymbol, number>
+): Setup | null {
   const strategyGroups = [STRATEGIES, FALLBACK_STRATEGIES] as const;
 
   for (const strategies of strategyGroups) {
@@ -192,16 +192,10 @@ function evaluateSetups(
 
     if (candidates.length > 0) {
       candidates.sort((left, right) => left.triggerPercent - right.triggerPercent);
-      if (
-        candidates.length > 1 &&
-        candidates[0].triggerPercent === candidates[1].triggerPercent
-      ) {
-        return { setup: null, hasTie: true };
-      }
-      return { setup: candidates[0], hasTie: false };
+      return candidates[0];
     }
   }
-  return { setup: null, hasTie: false };
+  return null;
 }
 
 function getDigitPercentages(history: DigitSample[]): number[] {
@@ -329,6 +323,7 @@ export function KingsbviiiTerminal({
   const readySymbolsRef = useRef<Set<KingsbviiiSymbol>>(new Set());
   const lastTickRef = useRef<Map<KingsbviiiSymbol, { epoch: number; quote: number }>>(new Map());
   const subscriptionsRef = useRef<Array<() => Promise<void>>>([]);
+  const sharedTickUnsubscribeRef = useRef<(() => void) | null>(null);
   const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
   const mirrorSettlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
   const profitRef = useRef(0);
@@ -345,7 +340,6 @@ export function KingsbviiiTerminal({
   const sequencesRef = useRef<Map<string, SetupSequence>>(new Map());
   const blockedUntilRef = useRef<Map<string, number>>(new Map());
   const marketTickCountsRef = useRef<Map<KingsbviiiSymbol, number>>(new Map());
-  const activeSetupKeyRef = useRef<string | null>(null);
   const autoRestartLockedRef = useRef(false);
   const logIdRef = useRef(0);
   mirrorEnabledRef.current =
@@ -444,7 +438,7 @@ export function KingsbviiiTerminal({
     [tradableMarkets]
   );
   const [marketDataVersion, setMarketDataVersion] = useState(0);
-  const setupEvaluation = useMemo(
+  const displayedSetup = useMemo(
     () =>
       evaluateSetups(
         historiesRef.current,
@@ -460,7 +454,6 @@ export function KingsbviiiTerminal({
   const percentageValues = getDigitPercentages(percentageHistory);
   const percentageReady = percentageHistory.length >= TICK_WINDOW;
   const latestMarketDigit = percentageHistory.at(-1)?.digit ?? null;
-  const displayedSetup = setupEvaluation.setup;
   const displayedSequence = displayedSetup
     ? sequencesRef.current.get(displayedSetup.setupKey)
     : undefined;
@@ -485,6 +478,8 @@ export function KingsbviiiTerminal({
         setErrorMessage(`Tick stream close failed: ${getErrorMessage(error)}`);
       });
     }
+    sharedTickUnsubscribeRef.current?.();
+    sharedTickUnsubscribeRef.current = null;
   }, []);
 
   const stopBot = useCallback(
@@ -530,19 +525,13 @@ export function KingsbviiiTerminal({
         symbol,
         (marketTickCountsRef.current.get(symbol) ?? 0) + 1
       );
-      let evaluation = evaluateSetups(
+      const setup = evaluateSetups(
         historiesRef.current,
-        scannerMarkets,
+        [symbol],
         blockedUntilRef.current,
-        marketTickCountsRef.current,
-        symbol
+        marketTickCountsRef.current
       );
-      const setup = evaluation.setup;
-      if (activeSetupKeyRef.current !== (setup?.setupKey ?? null)) {
-        sequencesRef.current.clear();
-        activeSetupKeyRef.current = setup?.setupKey ?? null;
-      }
-      if (!setup || setup.symbol !== symbol) return;
+      if (!setup) return;
 
       const setupHistory = historiesRef.current.get(symbol) ?? [];
       if (!isSetupThresholdMet(setup, setupHistory)) {
@@ -568,14 +557,13 @@ export function KingsbviiiTerminal({
               (marketTickCountsRef.current.get(symbol) ?? 0) + 8
             );
             sequencesRef.current.delete(setup.setupKey);
-            evaluation = evaluateSetups(
+            const nextSetup = evaluateSetups(
               historiesRef.current,
-              scannerMarkets,
+              [symbol],
               blockedUntilRef.current,
               marketTickCountsRef.current
             );
-            const nextSetup = evaluation.setup;
-            if (nextSetup?.symbol === symbol && isEntryTriggerDigit(nextSetup, digit)) {
+            if (nextSetup && isEntryTriggerDigit(nextSetup, digit)) {
               sequencesRef.current.set(nextSetup.setupKey, {
                 armed: true,
                 confirmations: 0,
@@ -601,7 +589,7 @@ export function KingsbviiiTerminal({
       }
       sequencesRef.current.set(setup.setupKey, sequence);
     },
-    [scannerMarkets]
+    []
   );
 
   const executeTradeRef = useRef<
@@ -940,7 +928,6 @@ export function KingsbviiiTerminal({
     stopLossRef.current = limit;
     sequencesRef.current.clear();
     blockedUntilRef.current.clear();
-    activeSetupKeyRef.current = null;
     marketTickCountsRef.current = new Map(selectedSymbols.map((symbol) => [symbol, 0]));
     readyRef.current = false;
     historiesRef.current = new Map(selectedSymbols.map((symbol) => [symbol, []]));
@@ -954,57 +941,83 @@ export function KingsbviiiTerminal({
     setBotEnabled(true);
     readyRef.current = true;
 
+    const sharedStreamSymbols = new Set<KingsbviiiSymbol>();
+    const processTickMessage = (symbol: KingsbviiiSymbol, data: Record<string, unknown>) => {
+      if (data.msg_type !== 'tick' || !isRecord(data.tick)) return;
+      const tick = data.tick as TickData;
+      if (
+        tick.symbol !== symbol ||
+        typeof tick.quote !== 'number' ||
+        !Number.isFinite(tick.quote) ||
+        typeof tick.epoch !== 'number' ||
+        !Number.isFinite(tick.epoch)
+      ) {
+        return;
+      }
+      const market = supportedMarkets.find((item) => item.underlying_symbol === symbol);
+      const pipSize =
+        typeof tick.pip_size === 'number'
+          ? pipSizeFromPip(tick.pip_size)
+          : pipSizeFromPip(market?.pip_size ?? 0.01);
+      const sample = {
+        epoch: tick.epoch,
+        quote: tick.quote,
+        digit: getLastDigit(tick.quote, pipSize),
+      };
+      if (!readySymbolsRef.current.has(symbol)) {
+        const pending = pendingSamplesRef.current.get(symbol) ?? [];
+        pending.push(sample);
+        if (pending.length > TICK_WINDOW) pending.shift();
+        pendingSamplesRef.current.set(symbol, pending);
+        return;
+      }
+      const previousTick = lastTickRef.current.get(symbol);
+      if (
+        previousTick &&
+        (sample.epoch < previousTick.epoch ||
+          (sample.epoch === previousTick.epoch && sample.quote === previousTick.quote))
+      ) {
+        return;
+      }
+      lastTickRef.current.set(symbol, { epoch: sample.epoch, quote: sample.quote });
+      const history = historiesRef.current.get(symbol) ?? [];
+      history.push(sample);
+      if (history.length > TICK_WINDOW + 1) history.shift();
+      historiesRef.current.set(symbol, history);
+      setMarketDataVersion((version) => version + 1);
+      processTick(symbol, sample.digit);
+    };
+    sharedTickUnsubscribeRef.current = ws.onMessage((data) => {
+      if (data.msg_type !== 'tick' || !isRecord(data.tick)) return;
+      const symbol = data.tick.symbol;
+      if (
+        typeof symbol === 'string' &&
+        isKingsbviiiSymbol(symbol) &&
+        sharedStreamSymbols.has(symbol)
+      ) {
+        processTickMessage(symbol, data);
+      }
+    });
+
     const results = await Promise.allSettled(
       selectedSymbols.map(async (symbol) => {
         const market = supportedMarkets.find((item) => item.underlying_symbol === symbol);
         const pipSize = pipSizeFromPip(market?.pip_size ?? 0.01);
-        const subscription = await ws.subscribe({ ticks: symbol }, (data) => {
-          if (!botEnabledRef.current || data.msg_type !== 'tick' || !isRecord(data.tick)) return;
-          const tick = data.tick as TickData;
-          if (
-            tick.symbol !== symbol ||
-            typeof tick.quote !== 'number' ||
-            !Number.isFinite(tick.quote) ||
-            typeof tick.epoch !== 'number' ||
-            !Number.isFinite(tick.epoch)
-          ) {
-            return;
-          }
-          const tickPipSize =
-            typeof tick.pip_size === 'number' ? pipSizeFromPip(tick.pip_size) : pipSize;
-          const sample = {
-            epoch: tick.epoch,
-            quote: tick.quote,
-            digit: getLastDigit(tick.quote, tickPipSize),
-          };
-          if (!readySymbolsRef.current.has(symbol)) {
-            const pending = pendingSamplesRef.current.get(symbol) ?? [];
-            pending.push(sample);
-            if (pending.length > TICK_WINDOW) pending.shift();
-            pendingSamplesRef.current.set(symbol, pending);
-            return;
-          }
-          const previousTick = lastTickRef.current.get(symbol);
-          if (
-            previousTick &&
-            (sample.epoch < previousTick.epoch ||
-              (sample.epoch === previousTick.epoch && sample.quote === previousTick.quote))
-          ) {
-            return;
-          }
-          lastTickRef.current.set(symbol, { epoch: sample.epoch, quote: sample.quote });
-          const history = historiesRef.current.get(symbol) ?? [];
-          history.push(sample);
-          if (history.length > TICK_WINDOW + 1) history.shift();
-          historiesRef.current.set(symbol, history);
-          setMarketDataVersion((version) => version + 1);
-          processTick(symbol, sample.digit);
-        });
+        let unsubscribe: (() => Promise<void>) | null = null;
+        try {
+          const subscription = await ws.subscribe({ ticks: symbol }, (data) => {
+            if (botEnabledRef.current) processTickMessage(symbol, data);
+          });
+          unsubscribe = subscription.unsubscribe;
+        } catch (error) {
+          if (!isDerivApiError(error) || error.code !== 'AlreadySubscribed') throw error;
+          sharedStreamSymbols.add(symbol);
+        }
         if (scanGeneration !== scanGenerationRef.current || !botEnabledRef.current) {
-          await subscription.unsubscribe();
+          if (unsubscribe) await unsubscribe();
           return { symbol, historyError: null };
         }
-        subscriptionsRef.current.push(subscription.unsubscribe);
+        if (unsubscribe) subscriptionsRef.current.push(unsubscribe);
 
         let initialSamples: DigitSample[] = [];
         let historyError: string | null = null;
@@ -1070,7 +1083,7 @@ export function KingsbviiiTerminal({
       }> =>
         result.status === 'fulfilled'
     );
-    if (initialized.length === 0 || subscriptionsRef.current.length === 0) {
+    if (initialized.length === 0) {
       botEnabledRef.current = false;
       setBotEnabled(false);
       setStatus('STOPPED');
@@ -1150,6 +1163,8 @@ export function KingsbviiiTerminal({
           console.error(`kingsbviii tick stream close failed: ${getErrorMessage(error)}`);
         });
       }
+      sharedTickUnsubscribeRef.current?.();
+      sharedTickUnsubscribeRef.current = null;
       const unsubscribe = settlementUnsubscribeRef.current;
       if (unsubscribe) {
         void unsubscribe().catch((error: unknown) => {
@@ -1177,14 +1192,12 @@ export function KingsbviiiTerminal({
           : 'Scanner stopped · start to scan'
         : displayedSetup
           ? displayedSequence?.armed
-            ? `${displayedSetup.direction} ${displayedSetup.barrier} · confirmation digit hit · confirmations ${displayedSequence.confirmations}/${REQUIRED_CONFIRMATIONS}`
-            : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for confirmation digit`
-          : setupEvaluation.hasTie
-            ? 'Tied percentage signals · waiting for a unique setup'
-            : scannerMarkets.some(
+            ? `${displayedSetup.direction} ${displayedSetup.barrier} · trigger digit hit · confirmations ${displayedSequence.confirmations}/${REQUIRED_CONFIRMATIONS}`
+            : `${displayedSetup.direction} ${displayedSetup.barrier} · waiting for trigger digit`
+          : scannerMarkets.some(
                   (symbol) => (historiesRef.current.get(symbol)?.length ?? 0) >= TICK_WINDOW
                 )
-              ? 'Waiting for a unique percentage-qualified setup'
+              ? 'Waiting for a percentage-qualified setup'
               : 'Waiting for 1,000 ticks per market';
 
   return (
