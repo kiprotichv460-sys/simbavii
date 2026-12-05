@@ -154,7 +154,7 @@ function CandleChart({
           />
         ))}
         {analysis?.zones.map((zone) => (
-          <g key={zone.kind}>
+          <g key={`${zone.kind}-${zone.price}`}>
             <rect
               x={padding}
               y={y(zone.high)}
@@ -180,9 +180,32 @@ function CandleChart({
               fontSize="10"
             >
               {zone.kind === 'support' ? 'Support' : 'Resistance'}
+              {zone.touches > 1 ? ` · ${zone.touches} touches` : ''}
             </text>
           </g>
         ))}
+        {analysis?.imbalances.map((imbalance) => {
+          const top = Math.max(padding, y(imbalance.high));
+          const bottom = Math.min(padding + plotHeight, y(imbalance.low));
+          if (bottom <= top) return null;
+          const bullish = imbalance.direction === 'bullish';
+          const color = bullish ? '#38bdf8' : '#c084fc';
+          return (
+            <g key={`fvg-${imbalance.time}`}>
+              <rect
+                x={padding}
+                y={top}
+                width={plotWidth}
+                height={Math.max(1, bottom - top)}
+                fill={color}
+                fillOpacity={imbalance.status === 'mitigated' ? 0.035 : 0.12}
+              />
+              <text x={padding + 4} y={Math.min(bottom - 2, top + 11)} fill={color} fontSize="9">
+                {bullish ? 'Bullish FVG' : 'Bearish FVG'} · {imbalance.status}
+              </text>
+            </g>
+          );
+        })}
         {analysis?.trendlines.map((trendline) => (
           <line
             key={trendline.kind}
@@ -249,6 +272,30 @@ function CandleChart({
             </text>
           </g>
         ))}
+        {analysis?.liquiditySweeps.map((sweep) => {
+          const x = timeX(sweep.time);
+          const highSweep = sweep.direction === 'SELL';
+          const yPosition = y(sweep.level);
+          return (
+            <g key={`sweep-${sweep.time}-${sweep.direction}`}>
+              <path
+                d={highSweep
+                  ? `M ${x} ${yPosition - 8} l -5 -8 h 10 z`
+                  : `M ${x} ${yPosition + 8} l -5 8 h 10 z`}
+                fill={highSweep ? '#fb7185' : '#34d399'}
+              />
+              <text
+                x={x}
+                y={yPosition + (highSweep ? -19 : 23)}
+                textAnchor="middle"
+                fill={highSweep ? '#fb7185' : '#34d399'}
+                fontSize="9"
+              >
+                {highSweep ? 'High sweep' : 'Low sweep'}
+              </text>
+            </g>
+          );
+        })}
       </svg>
       {forecast && (
         <p className="px-3 pb-2 text-[11px] text-muted-foreground">
@@ -267,6 +314,10 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
   const [candlesByTimeframe, setCandlesByTimeframe] = useState<Record<number, M5FireCandle[]>>({});
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [calendarAvailable, setCalendarAvailable] = useState(false);
+  const [newsHoldMinutes, setNewsHoldMinutes] = useState(30);
+  const [newsHoldUntil, setNewsHoldUntil] = useState<number | null>(null);
+  const [clockNow, setClockNow] = useState(() => Date.now());
   const notifiedSignalRef = useRef<string | null>(null);
 
   const groupedSymbols = useMemo(() => {
@@ -376,15 +427,42 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
     };
   }, [isActive, ws, isConnected, selectedSymbol, timeframe]);
 
+  useEffect(() => {
+    if (!isActive || !ws || !isConnected) {
+      setCalendarAvailable(false);
+      return;
+    }
+    let disposed = false;
+    void ws.send<Record<string, unknown>>({ economic_calendar: 1 })
+      .then((response) => {
+        if (disposed) return;
+        const calendar = response.economic_calendar;
+        setCalendarAvailable(Array.isArray(calendar) || (
+          typeof calendar === 'object' && calendar !== null
+        ));
+      })
+      .catch(() => {
+        // Calendar access is an optional capability probe; candle analysis remains independent.
+        if (!disposed) setCalendarAvailable(false);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [isActive, ws, isConnected]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setClockNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const newsHoldActive = newsHoldUntil !== null && newsHoldUntil > clockNow;
   const chartCandles = candlesByTimeframe[timeframe] ?? [];
-  const chartAnalysis = analyzeM5Fire(chartCandles, timeframe);
   const selectedMarket = symbols.find((symbol) => symbol.underlying_symbol === selectedSymbol);
   const selectedMarketGroup = marketGroup(selectedMarket);
-  const forexNewsUnavailable = selectedMarketGroup === 'Forex';
-  const recommendation =
-    forexNewsUnavailable || !chartAnalysis || chartAnalysis.bias === 'NEUTRAL'
-      ? 'NO TRADE / WAIT'
-      : chartAnalysis.bias;
+  const chartAnalysis = analyzeM5Fire(chartCandles, timeframe, selectedMarketGroup);
+  const recommendation = newsHoldActive
+    ? 'NO TRADE / WAIT'
+    : chartAnalysis?.signal ?? 'NO TRADE / WAIT';
   const currentTimeframe = TIMEFRAMES.find((item) => item.seconds === timeframe);
   const pipSize = pipSizeFromPip(selectedMarket?.pip_size ?? 0.01);
   const signalColor =
@@ -481,6 +559,52 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
             </p>
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2">
+            <div className="text-sm">
+              <p className="font-semibold text-amber-700 dark:text-amber-300">
+                NEWS UNVERIFIED / MANUAL CHECK
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {calendarAvailable
+                  ? 'Deriv calendar data detected; confirm event impact and timing manually.'
+                  : 'No Deriv calendar data available; signals do not require a paid news feed.'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={newsHoldActive}
+                  onChange={(event) => setNewsHoldUntil(
+                    event.target.checked ? Date.now() + newsHoldMinutes * 60_000 : null
+                  )}
+                  aria-label="Enable manual news hold"
+                />
+                Manual news hold
+              </label>
+              <select
+                value={newsHoldMinutes}
+                onChange={(event) => {
+                  const minutes = Number(event.target.value);
+                  setNewsHoldMinutes(minutes);
+                  if (newsHoldActive) setNewsHoldUntil(Date.now() + minutes * 60_000);
+                }}
+                className="h-8 rounded-md border border-input bg-background px-2 text-foreground"
+                aria-label="Manual news hold time window"
+              >
+                <option value={15}>15 min</option>
+                <option value={30}>30 min</option>
+                <option value={60}>1 hour</option>
+                <option value={120}>2 hours</option>
+              </select>
+              {newsHoldActive && newsHoldUntil && (
+                <span className="text-xs text-amber-700 dark:text-amber-300">
+                  Held until {new Date(newsHoldUntil).toLocaleTimeString()}
+                </span>
+              )}
+            </div>
+          </div>
+
           {error && (
             <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
               {error}
@@ -498,15 +622,6 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
             <div className="flex h-[240px] items-center justify-center rounded-lg border border-border bg-black/20 text-sm text-muted-foreground sm:h-[300px]">
               {isLoading ? 'Loading aligned candle history…' : 'Waiting for candle data'}
             </div>
-          )}
-
-          {forexNewsUnavailable && (
-            <p
-              role="status"
-              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300"
-            >
-              Deriv calendar/news data is unavailable on this connection. High-impact events and actual/forecast/previous figures cannot be checked, so Forex recommendations are held at NO TRADE / WAIT.
-            </p>
           )}
 
           <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_2fr]">
@@ -527,9 +642,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
               {chartAnalysis && (
                 <>
                   <p className="mt-3 text-sm font-medium">
-                    {forexNewsUnavailable
-                      ? `Technical bias: ${chartAnalysis.bias}`
-                      : nextCandleShape}
+                    {newsHoldActive ? 'Manual news hold active' : chartAnalysis.reason}
                   </p>
                   <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
                     {(
@@ -537,28 +650,51 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
                         ['Entry reference', chartAnalysis.levels.entry],
                         ['Stop loss', chartAnalysis.levels.stopLoss],
                         ['Take profit (2R)', chartAnalysis.levels.takeProfit],
-                        ['Estimate open', chartAnalysis.nextCandleEstimate.open],
-                        ['Estimate high', chartAnalysis.nextCandleEstimate.high],
-                        ['Estimate low', chartAnalysis.nextCandleEstimate.low],
-                        ['Estimate close', chartAnalysis.nextCandleEstimate.close],
+                        ['Risk / reward', chartAnalysis.riskReward],
                       ] as const
                     ).filter(([, price]) => price !== null)
                       .map(([label, price]) => (
                         <div key={label} className="flex justify-between gap-2">
                           <dt className="text-muted-foreground">{label}</dt>
-                          <dd className="font-mono">{price?.toFixed(pipSize)}</dd>
+                          <dd className="font-mono">
+                            {label === 'Risk / reward' ? `${price}R` : price?.toFixed(pipSize)}
+                          </dd>
                         </div>
                       ))}
                   </dl>
                   <p className="mt-2 text-xs text-muted-foreground">
-                    Structure: {chartAnalysis.structure}
+                    Structure: {chartAnalysis.structure} · Session: {chartAnalysis.session}
                   </p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Indicators: {chartAnalysis.indicators.movingAverage}, {chartAnalysis.indicators.macd}, SAR {chartAnalysis.indicators.parabolicSar}
+                    {chartAnalysis.indicators.movingAverageCross !== 'no recent crossover'
+                      ? ` · ${chartAnalysis.indicators.movingAverageCross}`
+                      : ''}
+                  </p>
+                  {chartAnalysis.patterns.length > 0 && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Patterns: {chartAnalysis.patterns.join(' · ')}
+                    </p>
+                  )}
+                  <ul className="mt-2 space-y-1 text-xs" aria-label="Pre-entry checklist">
+                    {[
+                      ...chartAnalysis.checklist,
+                      { label: 'News awareness: unverified; manual check required', passed: !newsHoldActive },
+                    ].map((item) => (
+                      <li
+                        key={item.label}
+                        className={item.passed
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-rose-600 dark:text-rose-400'}
+                      >
+                        {item.passed ? '✓' : '✗'} {item.label}
+                      </li>
+                    ))}
+                  </ul>
                 </>
               )}
               <p className="mt-3 text-[11px] text-muted-foreground">
-                {forexNewsUnavailable
-                  ? 'Reference levels are technical only, not a trade signal. Verify news independently before trading.'
-                  : 'Analysis is advisory only; prices and estimated levels may change.'}
+                {nextCandleShape} · Analysis is advisory only; verify news independently. No automatic trading.
               </p>
             </section>
             <section className="rounded-lg border border-border p-4">
@@ -569,7 +705,7 @@ export function M5FireTerminal({ isActive }: { isActive: boolean }) {
                 {chartAnalysis?.summary ?? 'Analysis appears after sufficient aligned candles load.'}
               </p>
               <p className="mt-2 text-xs text-muted-foreground">
-                {chartAnalysis?.context ?? 'Moon phase and Gann angle are informational context only.'}
+                {chartAnalysis?.context ?? 'Trend, structure, and market-session context are informational until candle history loads.'}
               </p>
             </section>
           </div>

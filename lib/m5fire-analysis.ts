@@ -8,6 +8,8 @@ export interface M5FireCandle {
 }
 
 export type M5FireBias = 'BUY' | 'SELL' | 'NEUTRAL';
+export type M5FireSignal = 'BUY' | 'SELL' | 'NO TRADE / WAIT';
+export type M5FireAssetGroup = 'Forex' | 'Gold' | 'Volatility' | null;
 
 export interface M5FireSwing {
   time: number;
@@ -20,6 +22,34 @@ export interface M5FireZone {
   low: number;
   high: number;
   kind: 'support' | 'resistance';
+  touches: number;
+}
+
+export interface M5FireImbalance {
+  time: number;
+  low: number;
+  high: number;
+  direction: 'bullish' | 'bearish';
+  status: 'unmitigated' | 'pullback' | 'mitigated';
+}
+
+export interface M5FireLiquiditySweep {
+  time: number;
+  level: number;
+  direction: 'BUY' | 'SELL';
+}
+
+export interface M5FireIndicators {
+  movingAverage: string;
+  movingAverageCross: string;
+  macd: string;
+  parabolicSar: string;
+  aligned: boolean;
+}
+
+export interface M5FireChecklistItem {
+  label: string;
+  passed: boolean;
 }
 
 export interface M5FireTrendline {
@@ -32,15 +62,24 @@ export interface M5FireTrendline {
 
 export interface M5FireAnalysis {
   bias: M5FireBias;
+  signal: M5FireSignal;
   confidence: number;
   summary: string;
+  reason: string;
   context: string;
   score: number;
+  riskReward: number | null;
   nextCandleEstimate: M5FireCandle;
   structure: string;
   swings: M5FireSwing[];
   zones: M5FireZone[];
   trendlines: M5FireTrendline[];
+  imbalances: M5FireImbalance[];
+  liquiditySweeps: M5FireLiquiditySweep[];
+  patterns: string[];
+  indicators: M5FireIndicators;
+  checklist: M5FireChecklistItem[];
+  session: string;
   levels: {
     entry: number;
     stopLoss: number | null;
@@ -238,9 +277,193 @@ function structureDirection(pivots: Pivot[]): { score: number; label: string } {
   const higherLow = lows[1].price > lows[0].price;
   const lowerHigh = highs[1].price < highs[0].price;
   const lowerLow = lows[1].price < lows[0].price;
-  if (higherHigh && higherLow) return { score: 1, label: 'higher highs/lows' };
-  if (lowerHigh && lowerLow) return { score: -1, label: 'lower highs/lows' };
-  return { score: 0, label: 'range structure' };
+  if (higherHigh && higherLow) return { score: 1, label: 'uptrend (higher highs/lows)' };
+  if (lowerHigh && lowerLow) return { score: -1, label: 'downtrend (lower highs/lows)' };
+  return { score: 0, label: 'range' };
+}
+
+function parabolicSar(candles: M5FireCandle[]): number {
+  if (candles.length < 2) return candles.at(-1)?.close ?? 0;
+  let rising = candles[1].close >= candles[0].close;
+  let sar = rising ? Math.min(candles[0].low, candles[1].low) : Math.max(candles[0].high, candles[1].high);
+  let extreme = rising ? Math.max(candles[0].high, candles[1].high) : Math.min(candles[0].low, candles[1].low);
+  let acceleration = 0.02;
+  for (let index = 2; index < candles.length; index += 1) {
+    const current = candles[index];
+    sar += acceleration * (extreme - sar);
+    if (rising) {
+      sar = Math.min(sar, candles[index - 1].low, candles[index - 2].low);
+      if (current.low < sar) {
+        rising = false;
+        sar = extreme;
+        extreme = current.low;
+        acceleration = 0.02;
+      } else if (current.high > extreme) {
+        extreme = current.high;
+        acceleration = Math.min(0.2, acceleration + 0.02);
+      }
+    } else {
+      sar = Math.max(sar, candles[index - 1].high, candles[index - 2].high);
+      if (current.high > sar) {
+        rising = true;
+        sar = extreme;
+        extreme = current.high;
+        acceleration = 0.02;
+      } else if (current.low < extreme) {
+        extreme = current.low;
+        acceleration = Math.min(0.2, acceleration + 0.02);
+      }
+    }
+  }
+  return sar;
+}
+
+function findImbalances(candles: M5FireCandle[]): M5FireImbalance[] {
+  const found: M5FireImbalance[] = [];
+  const start = Math.max(2, candles.length - 40);
+  for (let index = start; index < candles.length; index += 1) {
+    const first = candles[index - 2];
+    const third = candles[index];
+    const bullish = first.high < third.low;
+    const bearish = first.low > third.high;
+    if (!bullish && !bearish) continue;
+
+    const low = bullish ? first.high : third.high;
+    const high = bullish ? third.low : first.low;
+    const laterCandles = candles.slice(index + 1);
+    const touched = laterCandles.some((candle) => candle.low <= high && candle.high >= low);
+    const mitigated = bullish
+      ? laterCandles.some((candle) => candle.low <= low)
+      : laterCandles.some((candle) => candle.high >= high);
+    found.push({
+      time: third.time,
+      low,
+      high,
+      direction: bullish ? 'bullish' : 'bearish',
+      status: mitigated ? 'mitigated' : touched ? 'pullback' : 'unmitigated',
+    });
+  }
+  return found.slice(-6).reverse();
+}
+
+function findLiquiditySweeps(
+  candles: M5FireCandle[],
+  volatility: number
+): M5FireLiquiditySweep[] {
+  if (candles.length < 3) return [];
+  const current = candles[candles.length - 1];
+  const prior = candles.slice(-21, -1);
+  const priorHigh = Math.max(...prior.map((candle) => candle.high));
+  const priorLow = Math.min(...prior.map((candle) => candle.low));
+  const tolerance = Math.max(volatility * 0.02, Number.EPSILON);
+  const sweeps: M5FireLiquiditySweep[] = [];
+  if (current.high > priorHigh + tolerance && current.close < priorHigh) {
+    sweeps.push({ time: current.time, level: priorHigh, direction: 'SELL' });
+  }
+  if (current.low < priorLow - tolerance && current.close > priorLow) {
+    sweeps.push({ time: current.time, level: priorLow, direction: 'BUY' });
+  }
+  return sweeps;
+}
+
+function findPatterns(
+  candles: M5FireCandle[],
+  pivots: Pivot[],
+  volatility: number
+): string[] {
+  const patterns: string[] = [];
+  if (candles.length < 22) return patterns;
+  const price = candles.at(-1)!.close;
+  const recent = candles.slice(-21, -1);
+  const priorHigh = Math.max(...recent.map((candle) => candle.high));
+  const priorLow = Math.min(...recent.map((candle) => candle.low));
+  if (price > priorHigh) patterns.push('Bullish range breakout');
+  if (price < priorLow) patterns.push('Bearish range breakout');
+
+  const retestStart = Math.max(21, candles.length - 6);
+  for (let index = retestStart; index < candles.length - 1; index += 1) {
+    const before = candles.slice(Math.max(0, index - 20), index);
+    if (before.length < 2) continue;
+    const resistance = Math.max(...before.map((candle) => candle.high));
+    const support = Math.min(...before.map((candle) => candle.low));
+    const later = candles.slice(index + 1);
+    if (
+      candles[index].close > resistance &&
+      later.some((candle) => candle.low <= resistance + volatility * 0.1 && candle.close > resistance)
+    ) patterns.push('Bullish breakout retest');
+    if (
+      candles[index].close < support &&
+      later.some((candle) => candle.high >= support - volatility * 0.1 && candle.close < support)
+    ) patterns.push('Bearish breakout retest');
+  }
+
+  const highs = pivots.filter((pivot) => pivot.kind === 'high').slice(-2);
+  const lows = pivots.filter((pivot) => pivot.kind === 'low').slice(-2);
+  if (highs.length === 2 && Math.abs(highs[0].price - highs[1].price) <= volatility * 0.2) {
+    patterns.push('Equal highs / potential double top');
+  }
+  if (lows.length === 2 && Math.abs(lows[0].price - lows[1].price) <= volatility * 0.2) {
+    patterns.push('Equal lows / potential double bottom');
+  }
+  return [...new Set(patterns)];
+}
+
+function buildZones(
+  pivots: Pivot[],
+  volatility: number,
+  price: number
+): M5FireZone[] {
+  const tolerance = Math.max(volatility * 0.2, Number.EPSILON);
+  const zones: M5FireZone[] = [];
+  for (const kind of ['low', 'high'] as const) {
+    const clusters: Array<{ prices: number[]; latestIndex: number }> = [];
+    for (const pivot of pivots.filter((item) => item.kind === kind)) {
+      const cluster = clusters.find((item) =>
+        Math.abs(average(item.prices) - pivot.price) <= tolerance
+      );
+      if (cluster) {
+        cluster.prices.push(pivot.price);
+        cluster.latestIndex = Math.max(cluster.latestIndex, pivot.index);
+      } else {
+        clusters.push({ prices: [pivot.price], latestIndex: pivot.index });
+      }
+    }
+    const selected = clusters
+      .sort((left, right) =>
+        right.prices.length - left.prices.length ||
+        right.latestIndex - left.latestIndex ||
+        Math.abs(average(left.prices) - price) - Math.abs(average(right.prices) - price)
+      )
+      .slice(0, 3);
+    for (const cluster of selected) {
+      const level = average(cluster.prices);
+      zones.push({
+        kind: kind === 'low' ? 'support' : 'resistance',
+        price: level,
+        low: level - volatility * 0.12,
+        high: level + volatility * 0.12,
+        touches: cluster.prices.length,
+      });
+    }
+  }
+  return zones;
+}
+
+function forexSession(epoch: number): { label: string; open: boolean } {
+  const date = new Date(epoch * 1000);
+  const day = date.getUTCDay();
+  const hour = date.getUTCHours();
+  const open = (day === 0 && hour >= 21) || (day >= 1 && day <= 4) || (day === 5 && hour < 21);
+  const sessions = [
+    { name: 'Sydney', active: hour >= 21 || hour < 6 },
+    { name: 'Tokyo', active: hour >= 0 && hour < 9 },
+    { name: 'London', active: hour >= 7 && hour < 16 },
+    { name: 'New York', active: hour >= 12 && hour < 21 },
+  ].filter((session) => session.active).map((session) => session.name);
+  return {
+    label: open ? `${sessions.join(' / ') || 'Forex'} session (UTC)` : 'Forex market closed (UTC)',
+    open,
+  };
 }
 
 function makeTrendline(
@@ -250,6 +473,7 @@ function makeTrendline(
 ): M5FireTrendline | null {
   if (pivots.length < 2 || candles.length < 2) return null;
   const [first, second] = pivots.slice(-2);
+  if (second.index === first.index) return null;
   const slope = (second.price - first.price) / (second.index - first.index);
   const startIndex = Math.max(0, candles.length - 70);
   const endIndex = candles.length - 1;
@@ -264,7 +488,8 @@ function makeTrendline(
 
 export function analyzeM5Fire(
   candles: M5FireCandle[],
-  granularity = 300
+  granularity = 300,
+  assetGroup: M5FireAssetGroup = null
 ): M5FireAnalysis | null {
   const valid = candles.filter((candle) =>
     [candle.time, candle.open, candle.high, candle.low, candle.close].every(Number.isFinite)
@@ -280,11 +505,53 @@ export function analyzeM5Fire(
   let score = 0;
   const notes: string[] = [];
 
-  const fastEma = ema(closes.slice(-40), 9);
+  const fastEma = ema(closes, 9);
   const slowEma = ema(closes.slice(-80), Math.min(21, closes.length));
+  const mediumEma = ema(closes, 21);
+  const longEma = ema(closes, 50);
+  const previousFastEma = ema(closes.slice(0, -1), 9);
+  const previousMediumEma = ema(closes.slice(0, -1), 21);
+  const movingAverageDirection = closes.length >= 50 &&
+    fastEma > mediumEma && mediumEma > longEma && price > longEma
+      ? 1
+      : closes.length >= 50 && fastEma < mediumEma && mediumEma < longEma && price < longEma
+        ? -1
+        : 0;
+  const movingAverageCross =
+    previousFastEma <= previousMediumEma && fastEma > mediumEma
+      ? 'bullish crossover'
+      : previousFastEma >= previousMediumEma && fastEma < mediumEma
+        ? 'bearish crossover'
+        : 'no recent crossover';
+  const macdLine = ema(closes, 12) - ema(closes, 26);
+  const macdSeries = closes.map((_, index) =>
+    ema(closes.slice(0, index + 1), 12) - ema(closes.slice(0, index + 1), 26)
+  );
+  const macdSignal = ema(macdSeries.slice(-35), 9);
+  const macdHistogram = macdLine - macdSignal;
+  const macdDirection = macdLine > 0 ? 1 : macdLine < 0 ? -1 : 0;
+  const macdMomentum = macdHistogram > 0 ? 'momentum rising' : macdHistogram < 0 ? 'momentum slowing' : 'momentum flat';
+  const sar = parabolicSar(valid);
+  const sarDirection = price > sar ? 1 : price < sar ? -1 : 0;
+  const indicators: M5FireIndicators = {
+    movingAverage:
+      movingAverageDirection > 0 ? 'bullish alignment'
+        : movingAverageDirection < 0 ? 'bearish alignment'
+          : 'mixed alignment',
+    movingAverageCross,
+    macd: macdDirection > 0
+      ? `bullish; ${macdMomentum}`
+      : macdDirection < 0
+        ? `bearish; ${macdHistogram > 0 ? 'momentum recovering' : macdMomentum}`
+        : 'neutral',
+    parabolicSar: sarDirection > 0 ? 'bullish' : sarDirection < 0 ? 'bearish' : 'neutral',
+    aligned: movingAverageDirection !== 0 &&
+      movingAverageDirection === macdDirection &&
+      movingAverageDirection === sarDirection,
+  };
   const momentum = price - closes[Math.max(0, closes.length - 6)];
   const rsiValue = rsi(closes);
-  const macd = ema(closes.slice(-40), 12) - ema(closes.slice(-40), 26);
+  const macd = macdLine;
   const candleSignal = candlePattern(valid);
   const heikinAshi = valid.slice(-5).reduce(
     (state, candle, index) => {
@@ -414,35 +681,68 @@ export function analyzeM5Fire(
   const swingPivots = pivots.filter((pivot) => pivot.index >= Math.max(0, valid.length - 70));
   const supportPivots = swingPivots.filter((pivot) => pivot.kind === 'low');
   const resistancePivots = swingPivots.filter((pivot) => pivot.kind === 'high');
-  const chartLastLow = supportPivots.at(-1);
-  const chartLastHigh = resistancePivots.at(-1);
-  const zones: M5FireZone[] = [];
-  if (chartLastLow) {
-    zones.push({
-      kind: 'support',
-      price: chartLastLow.price,
-      low: chartLastLow.price - candleRange * 0.12,
-      high: chartLastLow.price + candleRange * 0.12,
-    });
-  }
-  if (chartLastHigh) {
-    zones.push({
-      kind: 'resistance',
-      price: chartLastHigh.price,
-      low: chartLastHigh.price - candleRange * 0.12,
-      high: chartLastHigh.price + candleRange * 0.12,
-    });
-  }
+  const zones = buildZones(swingPivots, candleRange, price);
   const trendlines = [
     makeTrendline(supportPivots, valid, 'support'),
     makeTrendline(resistancePivots, valid, 'resistance'),
   ].filter((line): line is M5FireTrendline => line !== null);
+  const imbalances = findImbalances(valid);
+  const liquiditySweeps = findLiquiditySweeps(valid, candleRange);
+  const patterns = findPatterns(valid, pivots, candleRange);
+  const directionalBias = bias === 'NEUTRAL' ? 0 : bias === 'BUY' ? 1 : -1;
+  const matchingImbalance = imbalances.some((imbalance) =>
+    imbalance.status === 'pullback' &&
+    ((directionalBias > 0 && imbalance.direction === 'bullish') ||
+      (directionalBias < 0 && imbalance.direction === 'bearish'))
+  );
+  const matchingSweep = liquiditySweeps.some((sweep) =>
+    (sweep.direction === 'BUY' && directionalBias > 0) ||
+    (sweep.direction === 'SELL' && directionalBias < 0)
+  );
+  const matchingPattern = patterns.some((pattern) =>
+    (directionalBias > 0 && pattern.startsWith('Bullish')) ||
+    (directionalBias < 0 && pattern.startsWith('Bearish'))
+  );
+  const structureAligned = structure.score === directionalBias && directionalBias !== 0;
+  const structureConfluence = directionalBias !== 0 &&
+    (structureAligned || matchingImbalance || matchingSweep || matchingPattern);
+  const entry = price;
+  const lastRelevantSwing = directionalBias > 0 ? support : resistance;
+  const fallbackRisk = Math.max(candleRange * 1.2, Math.abs(price) * 0.000001);
+  const swingRisk = lastRelevantSwing === undefined
+    ? fallbackRisk
+    : directionalBias > 0
+      ? price - lastRelevantSwing + candleRange * 0.1
+      : lastRelevantSwing - price + candleRange * 0.1;
+  const stopDistance = swingRisk > 0 && swingRisk <= candleRange * 3
+    ? Math.max(swingRisk, fallbackRisk * 0.5)
+    : fallbackRisk;
+  const riskReward = directionalBias ? 2 : null;
+  const session = assetGroup === 'Forex'
+    ? forexSession(valid[valid.length - 1].time)
+    : { label: assetGroup ? 'Deriv market session' : 'Session not classified', open: true };
+  const checklist: M5FireChecklistItem[] = [
+    { label: 'Trend indicators aligned (MA, MACD, Parabolic SAR)', passed: indicators.aligned },
+    { label: 'Structure or setup confluence present', passed: structureConfluence },
+    { label: 'Risk/reward at least 1:2', passed: riskReward !== null && riskReward >= 2 },
+    { label: 'Market session open', passed: session.open },
+  ];
+  const signal: M5FireSignal = directionalBias !== 0 && checklist.every((item) => item.passed)
+    ? directionalBias > 0 ? 'BUY' : 'SELL'
+    : 'NO TRADE / WAIT';
+  const failedChecks = checklist.filter((item) => !item.passed).map((item) => item.label);
+  const reason = signal === 'NO TRADE / WAIT'
+    ? `${directionalBias ? `${bias} technical bias; ` : ''}${failedChecks.join('; ') || 'No directional setup'}`
+    : `${signal} checklist passed: aligned indicators, structure/setup confluence and 1:2 risk/reward.`;
   return {
     bias,
+    signal,
     confidence,
     summary,
+    reason,
     context,
     score,
+    riskReward,
     nextCandleEstimate,
     structure: structure.label,
     swings: swingPivots.map((pivot) => ({
@@ -452,10 +752,16 @@ export function analyzeM5Fire(
     })),
     zones,
     trendlines,
+    imbalances,
+    liquiditySweeps,
+    patterns,
+    indicators,
+    checklist,
+    session: session.label,
     levels: {
-      entry: price,
-      stopLoss: direction ? price - direction * riskDistance : null,
-      takeProfit: direction ? price + direction * riskDistance * 2 : null,
+      entry,
+      stopLoss: directionalBias ? price - directionalBias * stopDistance : null,
+      takeProfit: directionalBias ? price + directionalBias * stopDistance * 2 : null,
     },
   };
 }
