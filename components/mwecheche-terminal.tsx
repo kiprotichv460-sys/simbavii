@@ -175,7 +175,7 @@ export function MwechecheTerminal({
 
       updateTradeCount(digit, 1);
       setErrorMessage(null);
-      addLog(`Bot ${digit} · opening DIGITDIFF for digit ${digit} · tick ${tick} · stake $${stake.toFixed(2)}.`);
+      addLog(`Bot ${digit} · opening DIGITMATCH for digit ${digit} · tick ${tick} · stake $${stake.toFixed(2)}.`);
       let finished = false;
       let unsubscribeContract: (() => Promise<void>) | null = null;
       const finish = () => {
@@ -194,7 +194,7 @@ export function MwechecheTerminal({
           proposal: 1,
           amount: stake,
           basis: 'stake',
-          contract_type: 'DIGITDIFF',
+          contract_type: 'DIGITMATCH',
           currency: 'USD',
           duration: 1,
           duration_unit: 't',
@@ -217,7 +217,7 @@ export function MwechecheTerminal({
         });
         const contractId = response.buy?.contract_id;
         if (!contractId) throw new Error('Deriv did not return a contract ID for the purchase.');
-        addLog(`Bot ${digit} · DIGITDIFF contract #${contractId} opened.`, 'positive');
+        addLog(`Bot ${digit} · DIGITMATCH contract #${contractId} opened.`, 'positive');
 
         let settled = false;
         const subscription = await socket.subscribe(
@@ -373,7 +373,7 @@ export function MwechecheTerminal({
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="text-xs font-semibold uppercase tracking-[0.2em] text-primary">Burnitor Trader</p>
-          <h2 className="text-xl font-bold text-foreground sm:text-2xl">Mwecheche · DIFFERS Bots</h2>
+          <h2 className="text-xl font-bold text-foreground sm:text-2xl">Mwecheche · MATCHES Bots</h2>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3 py-1.5 text-sm">
@@ -417,7 +417,7 @@ export function MwechecheTerminal({
             <div>
               <h3 className="font-semibold text-foreground">Bot 0–9 per-tick engine</h3>
               <p className="text-xs text-muted-foreground">
-                Every tick routes its last digit to the matching bot for a one-tick DIGITDIFF contract.
+                Every tick routes its last digit to the matching bot for a one-tick DIGITMATCH contract.
               </p>
             </div>
             <label className="min-w-52 space-y-1 text-xs text-muted-foreground">
