@@ -22,7 +22,7 @@ const TICK_WINDOW = 1000;
 const OVER_2_MAX_TRIGGER_PERCENT = 10.4;
 const OVER_3_MAX_TRIGGER_PERCENT = 10;
 const UNDER_6_MAX_TRIGGER_PERCENT = 10;
-const UNDER_7_MAX_TRIGGER_PERCENT = 10;
+const UNDER_7_MAX_TRIGGER_PERCENT = 10.4;
 const REQUIRED_CONFIRMATIONS = 1;
 const KINGSBVIII_SYMBOLS = [
   'R_10',
@@ -1450,7 +1450,7 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · OVER 3 below 10% · OVER 2 below 10.4% · UNDER 6 and UNDER 7 below 10% · Standard and Jump: 1 tick ·
+              1,000-tick scan · OVER 3 below 10% · OVER 2 below 10.4% · UNDER 6 below 10% · UNDER 7 below 10.4% · Standard and Jump: 1 tick ·
               1-second Volatility: 2 ticks · flat base stake · keeps trading until TP or SL.
             </p>
           </CardContent>
