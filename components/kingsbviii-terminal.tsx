@@ -86,24 +86,7 @@ interface TickData {
   pip_size?: unknown;
 }
 
-const STRATEGIES = [
-  {
-    direction: 'UNDER',
-    barrier: 6,
-    triggerDigits: [0, 1, 2, 3],
-    confirmationDigits: [3, 4, 5, 6],
-    maxTriggerPercent: UNDER_6_MAX_TRIGGER_PERCENT,
-  },
-  {
-    direction: 'OVER',
-    barrier: 3,
-    triggerDigits: [7, 8, 9],
-    confirmationDigits: [3, 4, 5, 6],
-    maxTriggerPercent: OVER_3_MAX_TRIGGER_PERCENT,
-  },
-] as const;
-
-const FALLBACK_STRATEGIES = [
+const PRIMARY_STRATEGIES = [
   {
     direction: 'OVER',
     barrier: 2,
@@ -152,48 +135,74 @@ function evaluateSetups(
   blockedUntil: Map<string, number>,
   marketTickCounts: Map<KingsbviiiSymbol, number>
 ): Setup | null {
-  const strategyGroups = [STRATEGIES, FALLBACK_STRATEGIES] as const;
+  const candidates: Setup[] = [];
 
-  for (const strategies of strategyGroups) {
-    const candidates: Setup[] = [];
+  for (const symbol of symbols) {
+    const history = histories.get(symbol) ?? [];
+    for (const strategy of PRIMARY_STRATEGIES) {
+      if (history.length < TICK_WINDOW + 1) continue;
 
-    for (const symbol of symbols) {
-      const history = histories.get(symbol) ?? [];
-      for (const strategy of strategies) {
-        if (history.length < TICK_WINDOW + 1) continue;
+      const currentCounts = getDigitCounts(
+        history.slice(-TICK_WINDOW).map(({ digit }) => digit)
+      );
+      for (const triggerDigit of strategy.triggerDigits) {
+        const triggerPercent = (currentCounts[triggerDigit] / TICK_WINDOW) * 100;
+        if (triggerPercent > strategy.maxTriggerPercent) continue;
 
-        const currentCounts = getDigitCounts(
-          history.slice(-TICK_WINDOW).map(({ digit }) => digit)
-        );
-        for (const triggerDigit of strategy.triggerDigits) {
-          const triggerPercent = (currentCounts[triggerDigit] / TICK_WINDOW) * 100;
-          if (triggerPercent > strategy.maxTriggerPercent) continue;
-
-          const setupKey = `${symbol}:${strategy.direction}:${strategy.barrier}:${triggerDigit}`;
-          if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) {
-            continue;
-          }
-
-          candidates.push({
-            symbol,
-            direction: strategy.direction,
-            barrier: strategy.barrier,
-            triggerDigits: [triggerDigit],
-            confirmationDigits: strategy.confirmationDigits,
-            triggerPercent,
-            maxTriggerPercent: strategy.maxTriggerPercent,
-            setupKey,
-          });
+        const setupKey = `${symbol}:${strategy.direction}:${strategy.barrier}:${triggerDigit}`;
+        if ((blockedUntil.get(setupKey) ?? -1) >= (marketTickCounts.get(symbol) ?? 0)) {
+          continue;
         }
+
+        candidates.push({
+          symbol,
+          direction: strategy.direction,
+          barrier: strategy.barrier,
+          triggerDigits: [triggerDigit],
+          confirmationDigits: strategy.confirmationDigits,
+          triggerPercent,
+          maxTriggerPercent: strategy.maxTriggerPercent,
+          setupKey,
+        });
       }
     }
+  }
 
-    if (candidates.length > 0) {
-      candidates.sort((left, right) => left.triggerPercent - right.triggerPercent);
-      return candidates[0];
-    }
+  if (candidates.length > 0) {
+    candidates.sort((left, right) => left.triggerPercent - right.triggerPercent);
+    return candidates[0];
   }
   return null;
+}
+
+function getRecoverySetup(setup: Setup, losingDigit: number): Setup {
+  if (setup.direction === 'OVER' && setup.barrier === 2) {
+    return {
+      ...setup,
+      direction: 'UNDER',
+      barrier: 6,
+      triggerDigits: [losingDigit],
+      confirmationDigits: [3, 4, 5, 6],
+      triggerPercent: 0,
+      maxTriggerPercent: UNDER_6_MAX_TRIGGER_PERCENT,
+      setupKey: `${setup.symbol}:UNDER:6:${losingDigit}:recovery`,
+    };
+  }
+
+  if (setup.direction === 'UNDER' && setup.barrier === 7) {
+    return {
+      ...setup,
+      direction: 'OVER',
+      barrier: 3,
+      triggerDigits: [losingDigit],
+      confirmationDigits: [3, 4, 5, 6],
+      triggerPercent: 0,
+      maxTriggerPercent: OVER_3_MAX_TRIGGER_PERCENT,
+      setupKey: `${setup.symbol}:OVER:3:${losingDigit}:recovery`,
+    };
+  }
+
+  return setup;
 }
 
 function getDigitPercentages(history: DigitSample[]): number[] {
@@ -748,11 +757,21 @@ export function KingsbviiiTerminal({
             } else if (limit > 0 && nextProfit <= -limit) {
               stopBot(`SL · ${primaryAccountLabel} $${nextProfit.toFixed(2)} · stopped.`, true);
             } else if (botEnabledRef.current) {
-              pendingRunRef.current = {
-                setup,
-                entryDigit,
-                duration: getTradeDuration(setup.symbol),
-              };
+              if (won) {
+                pendingRunRef.current = null;
+              } else {
+                const losingDigit = settlementDigit ?? entryDigit;
+                const recoverySetup = getRecoverySetup(setup, losingDigit);
+                pendingRunRef.current = {
+                  setup: recoverySetup,
+                  entryDigit: losingDigit,
+                  duration: 3,
+                };
+                addLog(
+                  `RECOVERY · ${recoverySetup.direction} ${recoverySetup.barrier} · losing digit ${losingDigit} · immediate entry.`,
+                  null
+                );
+              }
             } else {
               sequencesRef.current.clear();
             }
@@ -1461,8 +1480,8 @@ export function KingsbviiiTerminal({
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-muted-foreground sm:text-xs">
-              1,000-tick scan · trigger digit ≤10% for OVER 3 / UNDER 6 · ≤10.4% for OVER 2 / UNDER 7 · Standard and Jump: 1 tick ·
-              1-second Volatility: 2 ticks · flat base stake · keeps trading until TP or SL.
+              1,000-tick primary scan · OVER 2 / UNDER 7 · loss recovery: OVER 2 → UNDER 6, UNDER 7 → OVER 3 ·
+              Recovery uses the losing digit immediately · flat base stake · keeps trading until TP or SL.
             </p>
           </CardContent>
         </Card>
