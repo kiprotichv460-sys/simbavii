@@ -47,6 +47,7 @@ const DIGITS_2_TO_9 = [2, 3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_3_TO_9 = [3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_0_TO_9 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_0_TO_7 = [0, 1, 2, 3, 4, 5, 6, 7] as const;
+const NEXT_TICK_ENTRY_SEQUENCES = new Set(['0->1->0', '8->8->9', '0->0->0->0']);
 
 const COMMON_UNDER_PATTERNS: TriggerPattern[] = [
   { side: 'UNDER', sequence: '8->9->9', digits: [8, 9, 9] },
@@ -154,6 +155,10 @@ function isOneSecondVolatilitySymbol(symbol: VolatilitySymbol): boolean {
   return ONE_SECOND_VOLATILITY_SYMBOL_SET.has(symbol);
 }
 
+function needsNextTickEntry(sequence: string): boolean {
+  return NEXT_TICK_ENTRY_SEQUENCES.has(sequence);
+}
+
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Unexpected trading error.';
 }
@@ -184,6 +189,7 @@ export function SharpSniperTerminal({
   const historiesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
   const pendingLiveSamplesRef = useRef<Map<VolatilitySymbol, DigitSample[]>>(new Map());
   const sequenceTrackersRef = useRef<Map<VolatilitySymbol, number[]>>(new Map());
+  const pendingEntryTriggersRef = useRef<Map<VolatilitySymbol, TriggerCandidate>>(new Map());
   const candidateRef = useRef<TriggerCandidate[]>([]);
   const subscriptionsRef = useRef<Array<() => Promise<void>>>([]);
   const settlementUnsubscribeRef = useRef<(() => Promise<void>) | null>(null);
@@ -244,6 +250,7 @@ export function SharpSniperTerminal({
     readyRef.current = false;
     candidateRef.current = [];
     sequenceTrackersRef.current.clear();
+    pendingEntryTriggersRef.current.clear();
     if (selectionTimerRef.current) {
       clearTimeout(selectionTimerRef.current);
       selectionTimerRef.current = null;
@@ -351,6 +358,7 @@ export function SharpSniperTerminal({
             tradeInProgressRef.current = false;
             readyRef.current = false;
             sequenceTrackersRef.current.clear();
+            pendingEntryTriggersRef.current.clear();
             candidateRef.current = [];
             unsubscribeTicks();
             setStatus(limitMessage ? 'STOPPED' : 'COOLDOWN');
@@ -432,6 +440,7 @@ export function SharpSniperTerminal({
       const selected = scored[0];
       if (selected) {
         sequenceTrackersRef.current.clear();
+        pendingEntryTriggersRef.current.clear();
         void executeTrade(selected.candidate, selected.score, stake);
       }
     },
@@ -487,6 +496,7 @@ export function SharpSniperTerminal({
     historiesRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
     pendingLiveSamplesRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
     sequenceTrackersRef.current = new Map(availableMarkets.map((symbol) => [symbol, []]));
+    pendingEntryTriggersRef.current.clear();
     candidateRef.current = [];
     setMarkets(
       availableMarkets.map((symbol) => ({
@@ -569,6 +579,19 @@ export function SharpSniperTerminal({
           }
 
           if (!tradeInProgressRef.current) {
+            const pendingEntry = pendingEntryTriggersRef.current.get(symbol);
+            if (pendingEntry) {
+              pendingEntryTriggersRef.current.delete(symbol);
+              candidateRef.current.push(pendingEntry);
+              if (!selectionTimerRef.current) {
+                selectionTimerRef.current = setTimeout(() => {
+                  selectionTimerRef.current = null;
+                  flushCandidates(stake);
+                }, 75);
+              }
+              return;
+            }
+
             const progress = advanceSequence(
               sequenceTrackersRef.current.get(symbol) ?? [],
               digit,
@@ -576,12 +599,17 @@ export function SharpSniperTerminal({
             );
             sequenceTrackersRef.current.set(symbol, progress.tracker);
             if (progress.trigger) {
-              candidateRef.current.push({ symbol, ...progress.trigger });
-              if (!selectionTimerRef.current) {
-                selectionTimerRef.current = setTimeout(() => {
-                  selectionTimerRef.current = null;
-                  flushCandidates(stake);
-                }, 75);
+              const candidate = { symbol, ...progress.trigger };
+              if (needsNextTickEntry(candidate.sequence)) {
+                pendingEntryTriggersRef.current.set(symbol, candidate);
+              } else {
+                candidateRef.current.push(candidate);
+                if (!selectionTimerRef.current) {
+                  selectionTimerRef.current = setTimeout(() => {
+                    selectionTimerRef.current = null;
+                    flushCandidates(stake);
+                  }, 75);
+                }
               }
             }
           }
@@ -642,6 +670,7 @@ export function SharpSniperTerminal({
 
     for (const symbol of availableMarkets) {
       let tracker = sequenceTrackersRef.current.get(symbol) ?? [];
+      let pendingEntry = pendingEntryTriggersRef.current.get(symbol) ?? null;
       const seenPending = new Set<string>();
       const pending = [...(pendingLiveSamplesRef.current.get(symbol) ?? [])].sort(
         (left, right) => left.epoch - right.epoch
@@ -650,15 +679,32 @@ export function SharpSniperTerminal({
         const key = `${sample.epoch}:${sample.quote}`;
         if (historyTickKeys.get(symbol)?.has(key) || seenPending.has(key)) continue;
         seenPending.add(key);
+        if (pendingEntry) {
+          candidateRef.current.push(pendingEntry);
+          pendingEntry = null;
+          continue;
+        }
         const progress = advanceSequence(
           tracker,
           sample.digit,
           isOneSecondVolatilitySymbol(symbol)
         );
         tracker = progress.tracker;
-        if (progress.trigger) candidateRef.current.push({ symbol, ...progress.trigger });
+        if (progress.trigger) {
+          const candidate = { symbol, ...progress.trigger };
+          if (needsNextTickEntry(candidate.sequence)) {
+            pendingEntry = candidate;
+          } else {
+            candidateRef.current.push(candidate);
+          }
+        }
       }
       sequenceTrackersRef.current.set(symbol, tracker);
+      if (pendingEntry) {
+        pendingEntryTriggersRef.current.set(symbol, pendingEntry);
+      } else {
+        pendingEntryTriggersRef.current.delete(symbol);
+      }
     }
     pendingLiveSamplesRef.current.clear();
 
