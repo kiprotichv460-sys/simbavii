@@ -47,7 +47,14 @@ const DIGITS_2_TO_9 = [2, 3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_3_TO_9 = [3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_0_TO_9 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_0_TO_7 = [0, 1, 2, 3, 4, 5, 6, 7] as const;
-const NEXT_TICK_ENTRY_SEQUENCES = new Set(['0->1->0', '8->8->9', '0->0->0->0']);
+const NEXT_TICK_ENTRY_SEQUENCES = new Set([
+  '0->1->0',
+  '8->8->9',
+  '0->0->0->0',
+  '0->[3..9]->0',
+  '8->9->9',
+  '9->[0..7]->9',
+]);
 
 const COMMON_UNDER_PATTERNS: TriggerPattern[] = [
   { side: 'UNDER', sequence: '8->9->9', digits: [8, 9, 9] },
