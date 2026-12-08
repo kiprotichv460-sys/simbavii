@@ -24,6 +24,7 @@ import { MwechecheTerminal } from '@/components/mwecheche-terminal';
 import { KingsbviiiTerminal } from '@/components/kingsbviii-terminal';
 import { SharpSniperTerminal } from '@/components/sharp-sniper-terminal';
 import { M5FireTerminal } from '@/components/m5fire-terminal';
+import { PercentageTerminal } from '@/components/percentage-terminal';
 import type {
   AuthState,
   DerivAccount,
@@ -202,7 +203,7 @@ export function DigitsView({
   const digitTradeTypeOptions = getDigitTradeTypeOptions(localize);
   const [showLoginPrompt, setShowLoginPrompt] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    'trading' | 'mwecheche' | 'kingsbviii' | 'sharp-sniper' | 'm5fire'
+    'trading' | 'mwecheche' | 'kingsbviii' | 'sharp-sniper' | 'm5fire' | 'percentage'
   >('trading');
   const [mirrorEnabled, setMirrorEnabled] = useState(false);
   const [mwechecheSymbolLocked, setMwechecheSymbolLocked] = useState(false);
@@ -440,6 +441,18 @@ export function DigitsView({
             >
               M5FIRE
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('percentage')}
+              aria-current={activeTab === 'percentage' ? 'page' : undefined}
+              className={`shrink-0 rounded-t-lg border-b-2 px-4 py-2 text-sm font-semibold transition-colors ${
+                activeTab === 'percentage'
+                  ? 'border-primary text-primary'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              percentage
+            </button>
           </nav>
           {activeTab === 'trading' && (
             <div className="mx-auto w-full max-w-7xl px-1 pb-3 pt-2">
@@ -486,6 +499,11 @@ export function DigitsView({
       {!editMode && (
         <div className={activeTab === 'm5fire' ? 'block' : 'hidden'}>
           <M5FireTerminal isActive={activeTab === 'm5fire'} />
+        </div>
+      )}
+      {!editMode && (
+        <div className={activeTab === 'percentage' ? 'block' : 'hidden'}>
+          <PercentageTerminal />
         </div>
       )}
 
