@@ -57,6 +57,8 @@ interface PendingEntry {
   timer: ReturnType<typeof setTimeout>;
 }
 
+type ExecuteTrade = (settings: TradeSettings) => Promise<void>;
+
 function normalizeCandle(value: unknown, granularity: number): Candle | null {
   if (typeof value !== 'object' || value === null) return null;
   const raw = value as Record<string, unknown>;
@@ -201,10 +203,20 @@ export function PercentageTerminal() {
   const [entryStatus, setEntryStatus] = useState('Ready');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activity, setActivity] = useState<string[]>([]);
+  const [botRunning, setBotRunning] = useState(false);
+  const [botStatus, setBotStatus] = useState('Stopped');
 
   const pendingEntryRef = useRef<PendingEntry | null>(null);
   const buyingRef = useRef(false);
   const activeContractRef = useRef<ActiveContract | null>(null);
+  const botRunningRef = useRef(false);
+  const latestCandleRef = useRef<Candle | null>(null);
+  const executeTradeRef = useRef<ExecuteTrade | null>(null);
+  const botSettingsRef = useRef({
+    stake,
+    duration,
+    currency: auth.activeAccount?.currency ?? '',
+  });
   const targetProfitRef = useRef(0.11);
   const sellRequestedRef = useRef(new Set<number>());
   const settledContractsRef = useRef(new Set<number>());
@@ -241,6 +253,11 @@ export function PercentageTerminal() {
     : Math.max(0, Math.ceil((pendingEntryAt - clockNow) / 1000));
 
   const parsedTargetProfit = targetProfit.trim() === '' ? Number.NaN : Number(targetProfit);
+  botSettingsRef.current = {
+    stake,
+    duration,
+    currency: auth.activeAccount?.currency ?? '',
+  };
   if (Number.isFinite(parsedTargetProfit) && parsedTargetProfit >= 0) {
     targetProfitRef.current = parsedTargetProfit;
   }
@@ -278,6 +295,7 @@ export function PercentageTerminal() {
     }
     let disposed = false;
     let unsubscribe: (() => Promise<void>) | null = null;
+    latestCandleRef.current = null;
     setCandles([]);
     setChartLoading(true);
     setChartError(null);
@@ -297,6 +315,7 @@ export function PercentageTerminal() {
           .map((candle) => normalizeCandle(candle, timeframe))
           .filter((candle): candle is Candle => candle !== null)
           .sort((left, right) => left.time - right.time);
+        latestCandleRef.current = initial.at(-1) ?? null;
         setCandles(initial);
 
         const subscription = await ws.subscribe(
@@ -311,7 +330,63 @@ export function PercentageTerminal() {
           (data) => {
             if (disposed || typeof data.ohlc !== 'object' || data.ohlc === null) return;
             const update = normalizeCandle(data.ohlc, timeframe);
-            if (update) setCandles((current) => mergeCandle(current, update));
+            if (!update) return;
+
+            const previous = latestCandleRef.current;
+            if (!previous || update.time === previous.time) {
+              if (!previous || update.time >= previous.time) {
+                latestCandleRef.current = previous
+                  ? mergeCandle([previous], update)[0]
+                  : update;
+              }
+            } else if (update.time > previous.time) {
+              latestCandleRef.current = update;
+              if (
+                botRunningRef.current &&
+                update.time - previous.time === timeframe &&
+                !buyingRef.current &&
+                !activeContractRef.current &&
+                !pendingEntryRef.current
+              ) {
+                if (previous.close === previous.open) {
+                  setBotStatus(`Doji skipped · waiting for ${intervalLabel} candle close`);
+                  addActivity(`Doji ${intervalLabel} candle skipped · waiting for the next close.`);
+                } else {
+                  const settings = botSettingsRef.current;
+                  const amount = Number(settings.stake);
+                  if (!Number.isFinite(amount) || amount <= 0 || !settings.currency) {
+                    setBotStatus('Invalid trade settings · waiting for next candle close');
+                    setErrorMessage('Bot entry skipped: enter a valid stake and use an active account with a currency.');
+                    addActivity('Bot entry skipped · invalid stake or account currency.');
+                  } else {
+                    const tradeSettings: TradeSettings = {
+                      symbol: selectedSymbol,
+                      direction: previous.close > previous.open ? 'PUT' : 'CALL',
+                      stake: amount,
+                      duration: settings.duration,
+                      currency: settings.currency,
+                    };
+                    const directionLabel = tradeSettings.direction === 'CALL' ? 'Rise' : 'Fall';
+                    setBotStatus(`Entering ${directionLabel} · ${intervalLabel} candle`);
+                    addActivity(
+                      `${intervalLabel} candle closed ${previous.close > previous.open ? 'bullish' : 'bearish'} · entering ${directionLabel} on the next candle.`
+                    );
+                    const executeTrade = executeTradeRef.current;
+                    if (executeTrade) void executeTrade(tradeSettings);
+                  }
+                }
+              } else if (
+                botRunningRef.current &&
+                update.time - previous.time !== timeframe &&
+                !buyingRef.current &&
+                !activeContractRef.current &&
+                !pendingEntryRef.current
+              ) {
+                setBotStatus(`Candle gap · waiting for ${intervalLabel} candle close`);
+              }
+            }
+
+            setCandles((current) => mergeCandle(current, update));
           }
         );
         if (disposed) {
@@ -332,7 +407,7 @@ export function PercentageTerminal() {
       disposed = true;
       if (unsubscribe) void unsubscribe();
     };
-  }, [ws, isConnected, selectedSymbol, timeframe]);
+  }, [addActivity, intervalLabel, ws, isConnected, selectedSymbol, timeframe]);
 
   useEffect(() => {
     if (pendingEntryAt === null) return;
@@ -383,6 +458,9 @@ export function PercentageTerminal() {
       setLiveProfit(0);
       setCashOutStatus('Monitoring target');
       setEntryStatus('Contract open');
+      if (botRunningRef.current) {
+        setBotStatus(`Trade open · waiting for ${intervalLabel} candle close`);
+      }
       addActivity(`Contract ${contractId} opened · target profit ${targetProfitRef.current.toFixed(2)} ${settings.currency}.`);
 
       const subscription = await ws.subscribe(
@@ -414,6 +492,9 @@ export function PercentageTerminal() {
               setActiveContract(null);
               setCashOutStatus(sold ? 'Cashed out' : 'Closed at expiry');
               setEntryStatus('Ready');
+              if (botRunningRef.current) {
+                setBotStatus(`Trade closed · waiting for ${intervalLabel} candle close`);
+              }
             }
             const closeSubscription = contractSubscriptionsRef.current.get(contractId);
             contractSubscriptionsRef.current.delete(contractId);
@@ -464,18 +545,81 @@ export function PercentageTerminal() {
         setErrorMessage(`Contract ${openedContract.contractId} opened, but live monitoring failed: ${message}`);
         setEntryStatus('Contract open · monitoring unavailable');
         setCashOutStatus('Monitoring unavailable');
+        if (botRunningRef.current) {
+          setBotStatus(`Trade open · monitoring unavailable`);
+        }
         addActivity(`Contract ${openedContract.contractId} opened but its live stream failed · ${message}`);
       } else {
         setErrorMessage(message);
         setEntryStatus('Trade failed');
         setCashOutStatus('Not active');
+        if (botRunningRef.current) {
+          setBotStatus(`Trade failed · waiting for ${intervalLabel} candle close`);
+        }
         addActivity(`Trade failed · ${message}`);
       }
     } finally {
       buyingRef.current = false;
       setIsBuying(false);
     }
-  }, [addActivity, isConnected, ws]);
+  }, [addActivity, intervalLabel, isConnected, ws]);
+
+  executeTradeRef.current = executeTrade;
+
+  const startBot = useCallback(() => {
+    if (!ws || !isConnected) {
+      setErrorMessage('Connect to Deriv before starting the bot.');
+      return;
+    }
+    if (!auth.wsUrl || !auth.activeAccount) {
+      setErrorMessage('Log in to your Deriv account before starting the bot.');
+      return;
+    }
+    if (!selectedSymbol) {
+      setErrorMessage('Select an available market before starting the bot.');
+      return;
+    }
+    if (pendingEntryRef.current || buyingRef.current || botRunningRef.current) return;
+
+    const amount = Number(stake);
+    const target = Number(targetProfit);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setErrorMessage('Stake must be greater than zero.');
+      return;
+    }
+    if (!Number.isFinite(target) || target < 0) {
+      setErrorMessage('Target profit must be zero or greater.');
+      return;
+    }
+    if (!auth.activeAccount.currency) {
+      setErrorMessage('The active Deriv account has no currency available.');
+      return;
+    }
+
+    botRunningRef.current = true;
+    setBotRunning(true);
+    setErrorMessage(null);
+    setBotStatus(`Waiting for ${intervalLabel} candle close`);
+    addActivity(`Bot started · waiting for the active ${intervalLabel} candle to close.`);
+  }, [
+    addActivity,
+    auth.activeAccount,
+    auth.wsUrl,
+    intervalLabel,
+    isConnected,
+    selectedSymbol,
+    stake,
+    targetProfit,
+    ws,
+  ]);
+
+  const stopBot = useCallback(() => {
+    if (!botRunningRef.current) return;
+    botRunningRef.current = false;
+    setBotRunning(false);
+    setBotStatus('Stopped');
+    addActivity('Bot stopped · no further automatic entries will be placed.');
+  }, [addActivity]);
 
   const cancelPendingEntry = useCallback(() => {
     if (!pendingEntryRef.current) return;
@@ -564,6 +708,7 @@ export function PercentageTerminal() {
   ]);
 
   useEffect(() => () => {
+    botRunningRef.current = false;
     if (pendingEntryRef.current) clearTimeout(pendingEntryRef.current.timer);
     for (const unsubscribe of contractSubscriptionsRef.current.values()) void unsubscribe();
     contractSubscriptionsRef.current.clear();
@@ -739,6 +884,30 @@ export function PercentageTerminal() {
                 {isBuying ? 'Placing trade…' : activeContract ? `Contract ${activeContract.contractId} open` : 'Start Rise/Fall trade'}
               </Button>
             )}
+
+            <div className="space-y-2 rounded-lg border border-border p-3">
+              <div className="grid grid-cols-2 gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={startBot}
+                  disabled={!isConnected || botRunning || isBuying || pendingEntryAt !== null}
+                >
+                  Start Bot
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={stopBot}
+                  disabled={!botRunning}
+                >
+                  Stop Bot
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground" aria-live="polite">
+                Bot: {botStatus}
+              </p>
+            </div>
 
             {errorMessage && <p role="alert" className="text-sm text-destructive">{errorMessage}</p>}
             <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-black/10 p-3 text-sm">
