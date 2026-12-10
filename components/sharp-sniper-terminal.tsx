@@ -47,14 +47,6 @@ const DIGITS_2_TO_9 = [2, 3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_3_TO_9 = [3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_0_TO_9 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 const DIGITS_0_TO_7 = [0, 1, 2, 3, 4, 5, 6, 7] as const;
-const NEXT_TICK_ENTRY_SEQUENCES = new Set([
-  '0->1->0',
-  '8->8->9',
-  '0->0->0->0',
-  '0->[3..9]->0',
-  '8->9->9',
-  '9->[0..7]->9',
-]);
 
 const COMMON_UNDER_PATTERNS: TriggerPattern[] = [
   { side: 'UNDER', sequence: '8->9->9', digits: [8, 9, 9] },
@@ -114,6 +106,7 @@ interface TradeLogEntry {
   text: string;
   time: string;
   won: boolean;
+  kind: 'match' | 'entry' | 'settlement';
 }
 
 interface SequenceProgress {
@@ -162,10 +155,6 @@ function isOneSecondVolatilitySymbol(symbol: VolatilitySymbol): boolean {
   return ONE_SECOND_VOLATILITY_SYMBOL_SET.has(symbol);
 }
 
-function needsNextTickEntry(sequence: string): boolean {
-  return NEXT_TICK_ENTRY_SEQUENCES.has(sequence);
-}
-
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Unexpected trading error.';
 }
@@ -188,6 +177,7 @@ export function SharpSniperTerminal({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activeTrade, setActiveTrade] = useState<string | null>(null);
   const [isInitializing, setIsInitializing] = useState(false);
+  const [patternStatus, setPatternStatus] = useState<string | null>(null);
 
   const botEnabledRef = useRef(false);
   const tradeInProgressRef = useRef(false);
@@ -234,9 +224,9 @@ export function SharpSniperTerminal({
     );
   }, []);
 
-  const addLog = useCallback((text: string, won: boolean) => {
+  const addLog = useCallback((text: string, won: boolean, kind: TradeLogEntry['kind'] = 'settlement') => {
     setTradeLog((current) => [
-      { id: ++logIdRef.current, text, time: new Date().toLocaleTimeString(), won },
+      { id: ++logIdRef.current, text, time: new Date().toLocaleTimeString(), won, kind },
       ...current,
     ].slice(0, 20));
   }, []);
@@ -255,6 +245,7 @@ export function SharpSniperTerminal({
     botEnabledRef.current = false;
     cycleActiveRef.current = false;
     readyRef.current = false;
+    setPatternStatus(null);
     candidateRef.current = [];
     sequenceTrackersRef.current.clear();
     pendingEntryTriggersRef.current.clear();
@@ -368,6 +359,7 @@ export function SharpSniperTerminal({
             pendingEntryTriggersRef.current.clear();
             candidateRef.current = [];
             unsubscribeTicks();
+            setPatternStatus(null);
             setStatus(limitMessage ? 'STOPPED' : 'COOLDOWN');
             setActiveTrade(null);
             addLog(
@@ -517,6 +509,7 @@ export function SharpSniperTerminal({
     setStatus('SCANNING');
     setErrorMessage(null);
     setActiveTrade(null);
+    setPatternStatus(null);
 
     const historyPromise = Promise.allSettled(
       availableMarkets.map(async (symbol) => {
@@ -589,6 +582,16 @@ export function SharpSniperTerminal({
             const pendingEntry = pendingEntryTriggersRef.current.get(symbol);
             if (pendingEntry) {
               pendingEntryTriggersRef.current.delete(symbol);
+              const contractLabel =
+                pendingEntry.side === 'OVER' ? 'OVER 1' : 'UNDER 8';
+              setPatternStatus(
+                `${pendingEntry.symbol} · Next digit received · Entry executed on ${contractLabel}`
+              );
+              addLog(
+                `NEXT DIGIT ENTRY · ${pendingEntry.symbol} · ${pendingEntry.sequence} · ${contractLabel} · Executed on next tick`,
+                true,
+                'entry'
+              );
               candidateRef.current.push(pendingEntry);
               if (!selectionTimerRef.current) {
                 selectionTimerRef.current = setTimeout(() => {
@@ -607,17 +610,17 @@ export function SharpSniperTerminal({
             sequenceTrackersRef.current.set(symbol, progress.tracker);
             if (progress.trigger) {
               const candidate = { symbol, ...progress.trigger };
-              if (needsNextTickEntry(candidate.sequence)) {
-                pendingEntryTriggersRef.current.set(symbol, candidate);
-              } else {
-                candidateRef.current.push(candidate);
-                if (!selectionTimerRef.current) {
-                  selectionTimerRef.current = setTimeout(() => {
-                    selectionTimerRef.current = null;
-                    flushCandidates(stake);
-                  }, 75);
-                }
-              }
+              const contractLabel =
+                candidate.side === 'OVER' ? 'OVER 1' : 'UNDER 8';
+              pendingEntryTriggersRef.current.set(symbol, candidate);
+              setPatternStatus(
+                `${candidate.symbol} · Pattern matched ${candidate.sequence} · Armed for next digit · ${contractLabel}`
+              );
+              addLog(
+                `PATTERN MATCH · ${candidate.symbol} · ${candidate.sequence} · ${contractLabel} · Waiting for next digit`,
+                true,
+                'match'
+              );
             }
           }
         });
@@ -687,6 +690,16 @@ export function SharpSniperTerminal({
         if (historyTickKeys.get(symbol)?.has(key) || seenPending.has(key)) continue;
         seenPending.add(key);
         if (pendingEntry) {
+          const contractLabel =
+            pendingEntry.side === 'OVER' ? 'OVER 1' : 'UNDER 8';
+          setPatternStatus(
+            `${pendingEntry.symbol} · Next digit received · Entry executed on ${contractLabel}`
+          );
+          addLog(
+            `NEXT DIGIT ENTRY · ${pendingEntry.symbol} · ${pendingEntry.sequence} · ${contractLabel} · Executed on next tick`,
+            true,
+            'entry'
+          );
           candidateRef.current.push(pendingEntry);
           pendingEntry = null;
           continue;
@@ -699,11 +712,17 @@ export function SharpSniperTerminal({
         tracker = progress.tracker;
         if (progress.trigger) {
           const candidate = { symbol, ...progress.trigger };
-          if (needsNextTickEntry(candidate.sequence)) {
-            pendingEntry = candidate;
-          } else {
-            candidateRef.current.push(candidate);
-          }
+          const contractLabel =
+            candidate.side === 'OVER' ? 'OVER 1' : 'UNDER 8';
+          pendingEntry = candidate;
+          setPatternStatus(
+            `${candidate.symbol} · Pattern matched ${candidate.sequence} · Armed for next digit · ${contractLabel}`
+          );
+          addLog(
+            `PATTERN MATCH · ${candidate.symbol} · ${candidate.sequence} · ${contractLabel} · Waiting for next digit`,
+            true,
+            'match'
+          );
         }
       }
       sequenceTrackersRef.current.set(symbol, tracker);
@@ -734,6 +753,7 @@ export function SharpSniperTerminal({
       setErrorMessage('Some markets have no recent history yet; their scores use live ticks until warmed up.');
     }
   }, [
+    addLog,
     auth.activeAccount,
     auth.wsUrl,
     baseStake,
@@ -879,6 +899,12 @@ export function SharpSniperTerminal({
             </p>
           )}
 
+          {patternStatus && (
+            <div className="rounded-md border border-primary/30 bg-primary/10 px-3 py-2 text-sm font-medium text-primary">
+              {patternStatus}
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="w-full min-w-[560px] text-left text-sm">
               <thead className="border-b text-xs text-muted-foreground">
@@ -916,12 +942,18 @@ export function SharpSniperTerminal({
             {tradeLog.length === 0 ? (
               <p className="text-sm text-muted-foreground">No completed Sharp Sniper trades.</p>
             ) : (
-              <ul className="space-y-2">
+              <ul className="max-h-64 space-y-2 overflow-y-auto pr-1">
                 {tradeLog.map((entry) => (
                   <li
                     key={entry.id}
                     className={`flex flex-wrap justify-between gap-x-4 text-sm ${
-                      entry.won ? 'text-emerald-600' : 'text-destructive'
+                      entry.kind === 'match'
+                        ? 'text-amber-500'
+                        : entry.kind === 'entry'
+                          ? 'text-primary'
+                          : entry.won
+                            ? 'text-emerald-600'
+                            : 'text-destructive'
                     }`}
                   >
                     <span>{entry.text}</span>

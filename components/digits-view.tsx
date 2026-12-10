@@ -66,6 +66,81 @@ function getDigitTradeTypeOptions(
 // header: no OAuth navigation out of the editor.
 const noopAsyncAuth = async () => {};
 
+function TradingAnalysisPanel({
+  digitStats,
+  selectedDigit,
+}: {
+  digitStats: DigitStats;
+  selectedDigit: number;
+}) {
+  const overOne = digitStats.percentages.slice(2).reduce((total, value) => total + value, 0);
+  const underEight = digitStats.percentages.slice(0, 8).reduce((total, value) => total + value, 0);
+  const even = digitStats.percentages
+    .filter((_, digit) => digit % 2 === 0)
+    .reduce((total, value) => total + value, 0);
+  const odd = digitStats.percentages
+    .filter((_, digit) => digit % 2 === 1)
+    .reduce((total, value) => total + value, 0);
+  const matches = digitStats.percentages[selectedDigit] ?? 0;
+  const differs = Math.max(0, 100 - matches);
+  const strongerSide = overOne >= underEight ? 'OVER 1' : 'UNDER 8';
+  const strongerPercent = Math.max(overOne, underEight);
+  const evenSide = even >= odd ? 'EVEN' : 'ODD';
+  const evenPercent = Math.max(even, odd);
+
+  return (
+    <Card className="h-fit">
+      <CardHeader className="pb-2">
+        <CardTitle className="text-base">Trading Analyzer</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <div className="grid grid-cols-2 gap-2">
+          <div className="rounded-md border p-2">
+            <p className="text-xs text-muted-foreground">OVER 1</p>
+            <p className="font-bold text-emerald-500">{overOne.toFixed(1)}%</p>
+          </div>
+          <div className="rounded-md border p-2">
+            <p className="text-xs text-muted-foreground">UNDER 8</p>
+            <p className="font-bold text-destructive">{underEight.toFixed(1)}%</p>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <div className="rounded-md border p-2">
+            <p className="text-xs text-muted-foreground">Matches {selectedDigit}</p>
+            <p className="font-bold">{matches.toFixed(1)}%</p>
+          </div>
+          <div className="rounded-md border p-2">
+            <p className="text-xs text-muted-foreground">Differs</p>
+            <p className="font-bold">{differs.toFixed(1)}%</p>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <div className="rounded-md border p-2">
+            <p className="text-xs text-muted-foreground">EVEN</p>
+            <p className="font-bold">{even.toFixed(1)}%</p>
+          </div>
+          <div className="rounded-md border p-2">
+            <p className="text-xs text-muted-foreground">ODD</p>
+            <p className="font-bold">{odd.toFixed(1)}%</p>
+          </div>
+        </div>
+        <div className="rounded-md border border-primary/30 bg-primary/10 p-3">
+          <p className="text-xs font-semibold uppercase tracking-wide text-primary">Tool signal</p>
+          <p className="mt-1 font-bold">{strongerSide}</p>
+          <p className="text-xs text-muted-foreground">
+            {strongerPercent.toFixed(1)}% side strength · {evenSide} {evenPercent.toFixed(1)}%
+          </p>
+        </div>
+        {digitStats.totalTicks === 0 && (
+          <p className="text-xs text-muted-foreground">
+            Waiting for live ticks to build the analysis.
+          </p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export interface DigitsViewProps {
   // Auth
   authState: AuthState;
@@ -514,6 +589,9 @@ export function DigitsView({
           <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
             <div className="mx-auto flex w-full max-w-md flex-col gap-3 px-3 py-3">
               {isLoading ? <Skeleton className="h-[420px] w-full rounded-xl" /> : renderConfigurable()}
+              {!isLoading && (
+                <TradingAnalysisPanel digitStats={digitStats} selectedDigit={selectedDigit} />
+              )}
             </div>
           </div>
         ) : (
@@ -540,24 +618,28 @@ export function DigitsView({
              a no-op because each instance tracks its own drag). Full reordering
              lives in the builder's phone viewport, which renders the single
              mobile column. */
-          <div className="flex w-full max-w-5xl mx-auto flex-col px-4 py-4 pb-24">
+          <div className="flex w-full max-w-6xl mx-auto flex-col px-4 py-4 pb-24 overflow-y-auto overscroll-contain">
             {isLoading ? (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_440px]">
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_440px_220px]">
+                <Skeleton className="h-[420px] w-full rounded-xl" />
                 <Skeleton className="h-[420px] w-full rounded-xl" />
                 <Skeleton className="h-[420px] w-full rounded-xl" />
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_440px]">
-                <Card data-testid="market-column">
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_440px_220px]">
+                <Card data-testid="market-column" className="min-h-0 max-h-[calc(100dvh-180px)] overflow-y-auto">
                   <CardContent className="pt-4">
                     {renderConfigurable(MARKET_COLUMN_KEYS, false)}
                   </CardContent>
                 </Card>
-                <Card data-testid="controls-column">
+                <Card data-testid="controls-column" className="min-h-0 max-h-[calc(100dvh-180px)] overflow-y-auto">
                   <CardContent className="pt-4">
                     {renderConfigurable(CONTROLS_COLUMN_KEYS)}
                   </CardContent>
                 </Card>
+                <div className="min-h-0 max-h-[calc(100dvh-180px)] overflow-y-auto pr-1">
+                  <TradingAnalysisPanel digitStats={digitStats} selectedDigit={selectedDigit} />
+                </div>
               </div>
             )}
           </div>
@@ -643,6 +725,7 @@ export function DigitsView({
                   </div>
                 </CardContent>
               </Card>
+              <TradingAnalysisPanel digitStats={digitStats} selectedDigit={selectedDigit} />
             </>
           )}
         </div>
@@ -652,15 +735,16 @@ export function DigitsView({
            controls (trade type chips + trade controls) right — so both paths
            look identical. The `lg:` guard plays the same first-paint role as
            in the no-code grid (useIsMobile initialises to false). */
-        <div className="flex w-full max-w-5xl mx-auto flex-col px-4 py-4 pb-24">
+        <div className="flex w-full max-w-6xl mx-auto flex-col px-4 py-4 pb-24 overflow-y-auto overscroll-contain">
           {isLoading ? (
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_440px]">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_440px_220px]">
+              <Skeleton className="h-[420px] w-full rounded-xl" />
               <Skeleton className="h-[420px] w-full rounded-xl" />
               <Skeleton className="h-[420px] w-full rounded-xl" />
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_440px]">
-              <Card data-testid="market-column">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_440px_220px]">
+              <Card data-testid="market-column" className="min-h-0 max-h-[calc(100dvh-180px)] overflow-y-auto">
                 <CardContent className="flex flex-col gap-4 pt-4">
                   <SymbolSelector
                     symbols={symbols}
@@ -685,7 +769,7 @@ export function DigitsView({
                   )}
                 </CardContent>
               </Card>
-              <Card data-testid="controls-column">
+              <Card data-testid="controls-column" className="min-h-0 max-h-[calc(100dvh-180px)] overflow-y-auto">
                 <CardContent className="flex flex-col gap-4 pt-4">
                   {/* Rendered inside the controls card, so the edge fade is
                       drawn in the card colour rather than the page background. */}
@@ -717,6 +801,9 @@ export function DigitsView({
                   />
                 </CardContent>
               </Card>
+              <div className="min-h-0 max-h-[calc(100dvh-180px)] overflow-y-auto pr-1">
+                <TradingAnalysisPanel digitStats={digitStats} selectedDigit={selectedDigit} />
+              </div>
             </div>
           )}
         </div>
